@@ -1,0 +1,43 @@
+{
+ "file": "eval_core.parquet",
+ "rows": 219,
+ "sha256": "a09ef3a4c2a62506d4b87780564dbbf6aa31e0143a577fa43d00a688eae04da1",
+ "seed": 20261122,
+ "generator_version": "evalkit-0.1.0",
+ "created_utc": "2026-11-22T03:56:35+00:00",
+ "built_from": "Train families only: dft-bus-2026, hsy-energy-2024, liverpool-tpo-2026",
+ "answers": "computed by citytools; no language model wrote any answer",
+ "by_domain": {
+  "buildings_energy": 77,
+  "transport": 76,
+  "urban_greenery": 66
+ },
+ "by_template": {
+  "bus.marker_trap": 13,
+  "hsy.display_trap": 12,
+  "bus.miles_km_trap": 11,
+  "tpo.zone_area": 11,
+  "hsy.sector_share": 10,
+  "hsy.per_capita_unit": 10,
+  "hsy.change": 10,
+  "hsy.pks_consistency": 10,
+  "bus.pct_change": 10,
+  "bus.missing_year": 10,
+  "hsy.share_gap": 9,
+  "hsy.missing_year": 9,
+  "bus.lookup_value": 9,
+  "tpo.missing_confirmation": 9,
+  "tpo.trees_in_order": 9,
+  "tpo.zone_types": 9,
+  "bus.km_per_journey": 8,
+  "bus.share_of_base": 8,
+  "tpo.made_confirmed_days": 8,
+  "tpo.tree_distance": 8,
+  "hsy.largest_increase": 7,
+  "bus.rank_regions": 7,
+  "tpo.group_entry_iso": 6,
+  "tpo.blanks_count": 3,
+  "tpo.register_vs_layer": 2,
+  "tpo.csv_vs_geojson": 1
+ }
+}

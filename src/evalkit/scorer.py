@@ -1,0 +1,178 @@
+"""Local scorer mirroring the challenge rubric (AGENTS.md §3).
+
+Per element:  score = 0.8·c + 0.2·c·e   with c, e ∈ {0, 0.5, 1}
+- c (correctness): the element's value is stated in the answer text (numbers within tolerance and with the right
+  unit; booleans by stance; text/date/regex by match). Right number but unit missing → 0.5.
+- e (evidence): every anchor cited (source + locator) → 1; some anchor's source cited → 0.5; otherwise 0.
+Question = mean of its elements; aggregate = mean over cases within a domain, then the mean of the three domains.
+
+This is a rule-based approximation of an LLM judge. It is strict on numbers and lenient on phrasing; use it to
+compare runs, and recalibrate against the public leaderboard (§12.5).
+"""
+from __future__ import annotations
+
+import re
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+from citytools.core import to_date
+
+UNIT_WORDS = {   # every regex group listed for a unit must appear somewhere in the answer
+    "%": [r"%|per ?cent"], "percentage points": [r"percentage[- ]points?|\bpp\b|points"],
+    "gwh": [r"gwh"], "kwh": [r"kwh"], "ha": [r"hectares?|\bha\b"], "m": [r"\bm\b|metres?|meters?"],
+    "km": [r"\bkm\b|kilomet"], "days": [r"days?"], "rows": [r"rows?|records?"], "references": [r"references?|refs?"],
+    "tree": [r"trees?|points?"], "zone": [r"zones?"], "orders": [r"orders?"], "million": [r"million|\bm\b"], "billion": [r"billion|\bbn\b"],
+    "million vehicle kilometres": [r"million", r"kilomet|\bkm\b"], "£ million": [r"£", r"million"],
+}
+NEG = r"\b(no|not|cannot|can't|can not|shouldn't|should not|isn't|is not|doesn't|does not|don't|do not|incorrect|invalid|wrong|never|neither|nor)\b"
+POS = r"\b(yes|correct|valid|can|does|do|is)\b"
+MONTHS = "january february march april may june july august september october november december".split()
+
+
+def numbers_in(text: str) -> list[float]:
+    """All numbers in free text: 1,964.06 · -5.2 · 82.85% · 6.07 · 1 234,5 (space-thousands, decimal comma)."""
+    t = text.replace("−", "-").replace(" ", " ")
+    out = []
+    for m in re.finditer(r"(?<![\w.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])-?\d+(?:\.\d+)?", t):
+        s = m.group(0).replace(",", "")
+        try:
+            out.append(float(s))
+        except ValueError:
+            pass
+    return out
+
+
+def _has_unit(text: str, unit: str | None) -> bool:
+    if not unit:
+        return True
+    groups = UNIT_WORDS.get(unit.lower(), [re.escape(unit.lower())])
+    t = text.lower()
+    return all(re.search(g, t) for g in groups)
+
+
+def _stance(text: str) -> bool | None:
+    """True = affirms, False = denies, None = unclear.
+
+    An explicit Yes/No opening any sentence wins (compound answers often give a number first, then 'No — …');
+    otherwise negation cues in the first sentence decide."""
+    sentences = [x.strip().lower() for x in re.split(r"(?<=[.!?])\s+", text.strip()) if x.strip()]
+    for sent in sentences:
+        if re.match(r"^\W*no\b", sent):
+            return False
+        if re.match(r"^\W*yes\b", sent):
+            return True
+    first = sentences[0] if sentences else ""
+    if re.search(NEG, first):
+        return False
+    if re.search(POS, first):
+        return True
+    return None
+
+
+def _dates_in(text: str) -> set[date]:
+    found = set()
+    for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
+        try: found.add(date(int(m[1]), int(m[2]), int(m[3])))
+        except ValueError: pass
+    for m in re.finditer(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b", text):          # day-first
+        try: found.add(date(int(m[3]), int(m[2]), int(m[1])))
+        except ValueError: pass
+    for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + "|".join(MONTHS) + r")\s+(\d{4})\b", text.lower()):
+        found.add(date(int(m[3]), MONTHS.index(m[2]) + 1, int(m[1])))
+    for m in re.finditer(r"\b(" + "|".join(MONTHS) + r")\s+(\d{1,2}),?\s+(\d{4})\b", text.lower()):
+        found.add(date(int(m[3]), MONTHS.index(m[1]) + 1, int(m[2])))
+    return found
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w%]+", " ", str(s).lower())).strip()
+
+
+def correctness(el: dict, answer: str) -> float:
+    k, v = el["kind"], el["value"]
+    if not answer or not answer.strip():
+        return 0.0
+    if k == "number":
+        tol = el.get("tol") if el.get("tol") is not None else 0.005
+        tol = max(tol, abs(float(v)) * 1e-9)
+        # magnitude match: "fell by 5.20%" states -5.20 correctly; direction is checked by its own element
+        hit = any(abs(abs(n) - abs(float(v))) <= tol + 1e-12 for n in numbers_in(answer))
+        if not hit:
+            return 0.0
+        return 1.0 if _has_unit(answer, el.get("unit")) else 0.5
+    if k == "bool":
+        st = _stance(answer)
+        return 1.0 if st is not None and st == bool(v) else 0.0
+    if k == "text":
+        a = _norm(answer)
+        return 1.0 if any(_norm(x) in a for x in ([v] + list(el.get("aliases") or []))) else 0.0
+    if k == "date":
+        return 1.0 if to_date(v) in _dates_in(answer) else 0.0
+    if k == "regex":
+        pats = v if isinstance(v, (list, tuple)) else [v]
+        return 1.0 if any(re.search(p, answer, re.I) for p in pats) else 0.0
+    raise ValueError(k)
+
+
+def _cites(line: str, a: dict) -> tuple[bool, bool]:
+    """(source cited, source + locator cited) for one evidence line and one anchor."""
+    low = line.lower()
+    src_ok = a["src"].lower() in low or a["file"].lower() in low
+    if not src_ok:
+        return False, False
+    loc = str(a["loc"]).lower()
+    # cell tokens must match as whole tokens (H2 must not match H23); ranges like C26:D26 count for both ends
+    if re.fullmatch(r"[a-z]{1,3}\d+", loc):
+        return True, bool(re.search(rf"(?<![a-z0-9]){re.escape(loc)}(?!\d)", low))
+    return True, loc in low
+
+
+def evidence_support(el: dict, evidence: list[str]) -> float:
+    anchors = el.get("anchors") or []
+    if not anchors:
+        return 1.0
+    full = [any(_cites(l, a)[1] for l in evidence) for a in anchors]
+    src = [any(_cites(l, a)[0] for l in evidence) for a in anchors]
+    if all(full):
+        return 1.0
+    return 0.5 if any(full) or any(src) else 0.0
+
+
+def score_answer(elements: list[dict], answer: str, evidence: list[str]) -> dict:
+    rows = []
+    for el in elements:
+        c = correctness(el, answer)
+        e = evidence_support(el, evidence or [])
+        rows.append({"element": el["name"], "kind": el["kind"], "c": c, "e": e, "score": 0.8 * c + 0.2 * c * e})
+    df = pd.DataFrame(rows)
+    return {"score": float(df.score.mean()) if len(df) else 0.0, "elements": df}
+
+
+def score_set(qs: pd.DataFrame, answers: dict[str, tuple[str, list[str]]]) -> dict:
+    """qs: eval records (ID, Case_ID, Domain, elements). answers: ID -> (answer text, evidence lines)."""
+    per_q, per_el = [], []
+    for r in qs.itertuples():
+        ans, ev = answers.get(r.ID, ("", []))
+        s = score_answer(list(r.elements), ans, list(ev))
+        per_q.append({"ID": r.ID, "Case_ID": r.Case_ID, "Domain": r.Domain, "qtype": getattr(r, "qtype", None),
+                      "template_id": getattr(r, "template_id", None), "score": s["score"]})
+        per_el.append(s["elements"].assign(ID=r.ID))
+    q = pd.DataFrame(per_q)
+    case = q.groupby(["Domain", "Case_ID"]).score.mean().reset_index()
+    dom = case.groupby("Domain").score.mean()
+    return {"overall": float(dom.mean()), "by_domain": dom, "by_case": case, "by_question": q,
+            "by_element": pd.concat(per_el, ignore_index=True) if per_el else pd.DataFrame()}
+
+
+def parse_submission(md: str) -> dict[str, tuple[str, list[str]]]:
+    """Parse a submission Markdown (## ID / answer / ### Evidence / - lines) into ID -> (answer, evidence)."""
+    out = {}
+    for block in re.split(r"(?m)^##\s+(?!#)", md)[1:]:
+        head, _, body = block.partition("\n")
+        qid = head.strip()
+        ans, _, ev = body.partition("### Evidence")
+        lines = [l.strip()[2:].strip() for l in ev.splitlines() if l.strip().startswith("- ")]
+        out[qid] = (ans.strip(), lines)
+    return out

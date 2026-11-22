@@ -1,0 +1,8 @@
+qtype,buildings_energy,transport,urban_greenery,All,share_%
+All,261,148,191,600,100.0
+trap,72,58,70,200,33.3
+calc,73,40,55,168,28.0
+lookup,45,26,22,93,15.5
+spatial,47,6,32,85,14.2
+date,15,13,4,32,5.3
+reconcile,9,5,8,22,3.7
