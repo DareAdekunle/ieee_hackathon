@@ -2,7 +2,7 @@
 
 > Working brief for any coding agent in this repo. Read it fully before starting a task.
 > **Keep it current:** when you finish a task, update **§8 Status** and, if you made a design decision, **§9 Decisions**.
-> Last updated: 2026-11-22 (notebook 02b)
+> Last updated: 2026-11-23 (notebook 04 built; first real-model run pending)
 
 ---
 
@@ -72,7 +72,8 @@ ieee_hackathon/
 │   ├── 01_data_pipeline.ipynb     ← organise → verify → catalogue → profile → parse (done)
 │   ├── 02_tools.ipynb             ← tool tour + Gate 1 (Train answers) + Gate 2 (Test formats) (done)
 │   ├── 02b_eval_set.ipynb         ← Test type audit, eval_core generation, scorer gates (done)
-│   ├── 03_retrieval.ipynb         ← (next)
+│   ├── 03_retrieval.ipynb         ← per-pack index + context builder, retrieval gate (done)
+│   ├── 04_qa_loop.ipynb           ← QA loop: smoke · Train · pilot · full eval · Test → submission (built)
 │   └── StarterNotebook.ipynb      ← organisers' starter (reference only)
 ├── data/
 │   ├── raw/                       ← NEVER EDIT. As downloaded, canonical names.
@@ -81,14 +82,16 @@ ieee_hackathon/
 │   │   ├── archive/SourceMaterials.zip   ← full source archive (was misnamed SRC_535…_3dbag_page_a.zip)
 │   │   └── _duplicates/           ← byte-identical duplicate downloads (safe to delete)
 │   ├── catalog/                   ← small lookup tables (parquet; CSV copies) + tool_cards.json (LLM tool menu)
+│   ├── index/                     ← units.parquet (+manifest), retrieval_report.json, emb_*.npy (optional dense)
 │   └── processed/                 ← parsed outputs, one per Source_ID (see §6)
 ├── src/
 │   ├── citytools/                 ← deterministic tools (see §13); import with sys.path.insert(0, "src")
-│   └── evalkit/                   ← eval-set generators + local scorer (see §12, §14)
+│   ├── evalkit/                   ← eval-set generators + local scorer (see §12, §14)
+│   └── qaloop/                    ← LLM client + budget, tool registry, agent, runner, submission (see §16)
 ├── eval/                          ← data only; code is in src/evalkit (a package named `eval` would shadow the builtin)
 │   ├── sets/                      ← eval_core.parquet + .manifest.json, test_type_mix.csv (eval_testsrc_smoke later, separate)
 │   └── runs/                      ← one folder per QA-loop run: answers, scores, budget log
-└── outputs/submissions/           ← (planned)
+└── outputs/submissions/           ← validated submission Markdown files (written by notebook 04 §5)
 ```
 
 `_to_delete/` (if present) holds stray scratch files — safe to delete.
@@ -176,6 +179,8 @@ question + Context + pack_id
 - [x] Profiles for all 188 files (0 failures).
 - [x] Parsers: text, tables, GTFS, JSON records, spreadsheets (cell-level), vector, CityJSON, archives → 173 parsed, 15 on demand, 0 errors.
 - [x] Spot checks: Train-cited cells/records are findable (Helsinki `Tulokset!AA9`, `bus01.ods BUS01a!H23`, Liverpool `TPO453`).
+- [x] `src/qaloop` + `04_qa_loop.ipynb` (scripted-model tests): scripted Train answer scores 1.0 locally with the 4 correct cells cited; bad JSON, wrong source ID and bad `$n` references recover; a model that never stops is forced to `final` at step 9 (11 calls); token cap stops cleanly; runs are resumable; submission round-trip validates.
+- [x] `citytools.retrieve` + `03_retrieval.ipynb`: 1,896 citeable units; BM25 (+ optional dense). Source recall: eval_core src_all@3 = 1.00, Train src_all@8 = 1.00; gold sheets in context 100% (Train and eval_core). Context ≈ 2.3k tokens median, 5.6k max.
 - [x] `src/evalkit` + `02b_eval_set.ipynb`: **eval_core = 219 questions, 56 cases, 26 templates** (77 buildings_energy · 76 transport · 66 urban_greenery), Train sources only, answers computed by citytools. Scorer gate: Train references 1.000, blank 0, no evidence 0.800; generated references 1.000; numbers +7% → 0.70; deterministic for seed 20261122.
 - [x] `src/citytools` (11 modules, 100 tool cards) + `02_tools.ipynb`. **Gate 1: 16/16** Train reference checks reproduced by tools alone. **Gate 2: 20/20** tools run on real Test formats; King County LAZ rebuilds the supplied min/max teaching grids cell for cell.
 
@@ -193,9 +198,9 @@ question + Context + pack_id
    - generic: date difference (inclusive/exclusive), unit conversion, HALF_UP rounding at the end only
    - Unit tests: every Train reference answer must be reproducible from tools alone.
 3. [x] **`02b_eval_set.ipynb`** — done (see §14). 219 questions / 56 cases / 26 templates; all gates pass.
-4. [ ] **`03_retrieval.ipynb`** — per-pack index over `processed/text` + table/column cards; guides pinned.
-5. [ ] **`04_qa_loop.ipynb`** — router → retrieve → tools → answer + evidence; call/token budget counter; scored on `eval_core` after every change.
-6. [ ] Submission writer + validator against `SampleSubmission.md` (every ID once, order preserved).
+4. [x] **`03_retrieval.ipynb`** — done (see §15). Gate passed: eval_core src_all@5 = 1.00; gold sheets in context 100%.
+5. [~] **`04_qa_loop.ipynb`** — built and tested end to end with a scripted stand-in model (no Ollama in the build sandbox). Notebook 03 §7 sheet-choice gate added (rules: Train 1.0, eval_core 0.922; rerank pending sentence-transformers). TODO: fix ambiguous `gen_bus.lookup_value` items (BUS02a blocks, "£ for …" in bus04). First real smoke run 2026-11-23: score 0.3 (wrong sheet, label orientation, stored vs displayed) → fixes in decisions log. Retrieval pass 2 done 2026-11-23 (see §9). **Next: rebuild index (done), re-run notebook 03 and §1–3 of 04** and record smoke trace, Train score and pilot score here.
+6. [x] Submission writer + validator (`qaloop.submission`): 600 IDs in template order; refuses missing IDs and placeholders; checks evidence lines start with a known SOURCE_ID.
 7. [ ] **First leaderboard submission as soon as 04 runs end to end**, even if rough — it calibrates the local scorer against the real one.
 8. [ ] Iterate on failure categories; decide on fine-tuning only after the baseline (see §9).
 9. [ ] (Optional, by **30 Nov**) dataset proposals to organisers for same-type external data (other cities' tree inventories, another GTFS feed, other Sanborn sheets from LoC, another WorldCover tile).
@@ -226,6 +231,23 @@ question + Context + pack_id
 | 2026-11-22 | Local scorer is rule-based (no LLM judge yet): numbers by magnitude ± tolerance with a separate unit check; Yes/No from sentence openings, else first-sentence negation; text by normalised substring; regex for qualitative claims; evidence = source ID **or filename** + locator token. | Train evidence names files, not Source_IDs; deterministic and fast; recalibrate after first leaderboard score. |
 | 2026-11-22 | Reference answers print through `round_half_up`. | Python's binary `format` rounding (2.675 → 2.67) disagreed with HALF_UP element values. |
 | 2026-11-22 | `citytools.core.round_half_up` casts with `float()` first. | NumPy 2 `repr` is `np.float64(…)` and broke Decimal parsing — a real tool bug found by generation. |
+| 2026-11-22 | Retrieval = BM25 by default; multilingual-e5-small dense + RRF only when installed and at least as good on eval_core. | HF downloads unavailable in the build sandbox; BM25 already passes the gate; dense mainly helps non-English Test packs. |
+| 2026-11-22 | Spreadsheet packs get a full **sheet directory** in the context instead of relying on sheet ranking. | DfT pack has ~70 near-identical sheets; ranking found the gold sheet in top-3 only 85% of the time, the directory 100%. |
+| 2026-11-22 | Search diversification: named files guaranteed a slot; ≤ ceil(k/2) units per source; priors sheet_rows 0.7, notes 0.9, Cover/TOC sheets 0.5; light plural stemming. | Multi-file questions (bus03 + bus01) lost one file; plurals (kilometres) missed. |
+| 2026-11-23 | Model runtime: **Ollama `qwen3.5:2b`** on the Mac (M3 Pro, 18 GB); `think: false`, temperature 0, seed 7, num_ctx 16384. Digest + parameter count recorded in every run's `config.json`. | User has Ollama; official library tag gives clean provenance; MLX (`mlx-vlm`) kept as fallback. |
+| 2026-11-23 | Agent protocol: one JSON action per call, constrained by Ollama `format` (JSON schema with an enum of the pack's tools + `final`); when forced, the schema allows only `final`. Max 9 tool steps. | A 2B model needs constrained output; the schema makes the step limit unbreakable. |
+| 2026-11-23 | Evidence lines come from the tools actually used (their `ToolResult.evidence`) plus retrieved units the model cites by locator — not from model-written text. | Locators are exact and always start with a real SOURCE_ID. |
+| 2026-11-23 | Tool menu filtered by the pack's file families (8–15 tools per question). `$n` references let `calc` use exact earlier values. | Fewer, relevant choices for a small model; no number copying. |
+| 2026-11-23 | Retrieval default mode is an explicit setting (`CITYTOOLS_RETRIEVAL_MODE`, default `bm25`); embeddings via Ollama `bge-m3` (or sentence-transformers e5) only after notebook 03 §5 shows hybrid ≥ BM25 on eval_core. | Avoid switching ranking on untested just because a model is installed. Train data cannot measure the cross-lingual gain (single-sheet Finnish workbook). |
+| 2026-11-23 | Known local-scorer bias: blanket "No." scores 0.875 on bool elements. | Bool elements only check stance; the real judge also checks the reasoning — read trap answers by hand. |
+| 2026-11-23 | After first real smoke run (qwen3.5:2b, score 0.3, wrong sheet BUS01h): action schema puts `action` first and `thought` last (≤200 chars); value mode (stored/displayed) comes from the question Context, not the model; `lookup` tries swapped row/column labels and lists valid labels on failure; repeated failed calls are skipped; sheet cards drop DfT boilerplate and list column-A row labels; sheet directory shows unit + year span; spreadsheet packs retrieve k=12 and over-budget hits are still named. | BM25 alone ranks the "percentage of total" sheets above BUS01a for that question; the directory + prompt rule ("pick the sheet whose title matches the measure") is the fix, not more ranking tweaks. |
+| 2026-11-23 | Second smoke run (score 0.267): model picked BUS08a (concessionary passes), swapped pct_change arguments, and repeated the same calc 7×. Added (a) a **sheet-selection call** before the loop for spreadsheet packs — schema-constrained to the directory's sheet names, the model first names the measure, chosen sheet cards are pinned above the context (1 call of 15); (b) any identical repeated call is answered "REPEATED" without running, 3 repeats force the final; (c) `calc` documents a/b roles and echoes the formula with values in its notes. | Sheet choice is a small classification task the 2B model can do when it is the only task; the loop was losing it among 20k chars of context. |
+| 2026-11-23 | **Sheet choice moved to code** (`citytools.sheetrank`): content gate (question years + pack labels present in the sheet) → order by title (measure-line overlap, penalty for unrequested qualifiers: concessionary, per head, % of total, per journey, support, prices…) or optional cross-encoder rerank (`CITYTOOLS_SHEETRANK=rerank`, `BAAI/bge-reranker-v2-m3`); a sheet/file named in the question wins. Top sheet pinned as **USE** + 2 alternatives. The model's sheet-selection call was removed. Added `lookup_many` (rows × cols in one call, one $n per cell) and label aliases in `lookup` ("rest of England" → "England outside London", UK/GB). | sheet@1: Train 1.0, eval_core 0.922 (rules); misses are eval-set ambiguities. Train smoke question now resolves to H23/H29/T23/T29 → 82.85% / 87.60%, matching the reference. |
+| 2026-11-23 | Third smoke run: right sheet (BUS01a) and one `lookup_many`, but the model mapped "rest of England" to "English metropolitan areas", wrote values as references (`$1821.0`), repeated the failed calc 8×, and the forced final invented 201.95%. Added: **label hints** under the USE sheet (question wording → the sheet's own label and cell, e.g. 'the rest of England' → column T 'England outside London'; years → rows); `$<value>` that matches an earlier result is read as that number, other bad refs list the valid `$n`; repeated failed calls count toward the 3-repeat forced final. | Each fix removes one way the 2B model can go wrong; the arithmetic stays in tools. Open: check final-answer numbers against tool results. |
+| 2026-11-23 | After the first real Train (0.183) and pilot (0.358) runs, seven fixes: (1) any tool exception becomes an observation; table tools reject non-table sources with the list of valid ones and read multi-layer/multi-table sources (`layer=`); (2) `lookup_many(compare=share|pct_change|diff|ratio, base=…)` does the per-place arithmetic and states closest/highest/lowest; (3) `lookup` returns the sheet's unit (e.g. "Passenger kilometres (billions)") and `calc` converts billions/millions automatically, accepts op synonyms (divide, multiply, subtract, days…) and date differences; (4) stacked-block sheets (HSY `Tulokset`: one block per area, two block types) — `blocks()` detection, `lookup(block=…)`, block listing in the label hints, column letters accepted; (5) `citytools.records`: rows/features carrying an identifier named in the question (TPO005, 175/T1, 1772/G1) are pinned with exact fields, blanks marked; (6) area/distance take the CRS from the question (BNG → 27700 etc.) and never measure in a geographic CRS; (7) the final answer is checked: numbers/dates not traceable to tool results, pinned blocks or the question trigger one rewrite (`unsupported_numbers` in each record). | Direct tool checks on the failed questions now give the reference values: smoke 82.85/87.60 + "rest of England closest"; km/journey 6.07; distance 5.69 m; zone area 0.02 ha; TPO106 72 days; TPO005 confirmed date blank. Baseline runs renamed `*_baseline`; Train run folders are now timestamped. |
+| 2026-11-23 | **Retrieval pass 2** (`citytools.passages`, `retrieve`): (1) text units are re-cut to **one locator each** (PDF page, section, line block; ≤900 chars) instead of the 1500-char chunks that spanned "page 12 to page 13" (44% of PDF chunks); (2) last third of the k slots go to source coverage (each unseen source's best unit if ≥0.2× top score); (3) identical content across files (.ods/.xlsx, .csv/.json) collapses to one hit with an "identical content also in" note; (4) new `table_values` units: distinct values + counts of low-cardinality columns; (5) the Context column is a down-weighted (0.3) second query via `search(..., extra=)`. Gates unchanged (Train/eval_core gold sheets+sources in the model's context 100%; sheet@1 1.0 / 0.922; src_all@8 1.0). **Hybrid with Ollama `bge-m3` is worse than BM25** on lexical pseudo-queries (hard@5: bm25 0.914, hybrid 0.820, dense 0.646) → default stays `bm25`; cross-lingual gain unmeasurable on Train. | Evidence precision needs exact pages; the Train gate is saturated, so changes were judged on regressions plus unlabelled Test diagnostics (identifier recall 104/104). Pseudo-query benchmark is for structure comparison only, nothing is fitted on Test text. |
+| 2026-11-24 | Smoke-test fixes: (1) **sheet lock** (`agent._guard_args`): sheet tools are redirected to the sheet `sheetrank` chose until a call on it fails; mistyped source IDs are repaired by closest match; (2) **answer from tools**: if numbers in the final answer are still untraceable after the one rewrite, the answer is built from tool results only (or says no value was returned) instead of keeping the model's text; (3) `lookup_many` re-orients labels from the sheet itself (column letters → header text, rows/columns swapped, missing years from base/question); (4) scorer: a number element named after an entity ('london_pct') must stand next to that entity in the answer ("outside/rest of London" mentions are not "London"). Smoke question now 1.0 in 2 calls with the correct cells H23/H29/T23/T29; swapped-values answer scores 0 on both place elements; references still 1.0 (Train, eval_core). Train run `train_*_guarded`: 0.406 (was 0.183). Still failing: HSY stacked-block sheets (Helsinki/Espoo lookups), bus03 km-per-journey (calc without the right cells), missing-year trap. | The earlier 0.9 hid a swapped, unsupported answer; the local scorer only checked that the numbers appeared somewhere. |
+| 2026-11-24 | **HSY block lookups + loop hardening.** (1) `lookup_many` on stacked-block sheets sorts every label the model gives into areas (block labels; "metropolitan" → PKS), row labels (English → Finnish via a small glossary `sheetrank.FI_EN`: residential → Asuminen, total → Yhteensä …) and years (column letters → year headers), whatever list it put them in; defaults rows/years from the question; base for a share = the total row. (2) `lookup_many` returns both change and % change for diff/pct_change, names highest/lowest with values, and the gap in percentage points; infers `compare` when the model omitted it (share / change questions). (3) Sheet lock widened to the top-3 ranked sheets (multi-sheet ratio questions); sheet ranking now weights the measure phrase of the title (e.g. "Operating revenue"). (4) Agent: `lookup` with lists → `lookup_many`; `calc` rejects numbers typed from memory (must come from tool results/question); one **repair step** lets the model call a tool to compute an untraceable number before the answer is accepted; `cols='AA'` no longer crashes. (5) `[z]`-style marker cells carry the sheet's legend text + cell as evidence; the question's file-type words ("the GeoPackage", "the CSV") list the matching files with row counts/columns; pinned record evidence is always cited. Train (qwen3.5:2b, 9 Qs): 0.183 → 0.406 → 0.511 → 0.687 → 0.765 → **0.876**. Remaining: zero-share trap (no_split not stated), TPO duplicate check (evidence), bus03 km-per-journey (two-sheet ratio). | Each fix removes one concrete failure seen in a trace; Train is only 9 questions, so generalisation is checked with the eval_core pilot. |
 | 2026-11-19 | Any synthetic training data must be template-generated from Train/approved sources, with provenance per example (source ID + locator, generator, seed, script, file hash). | Data-provenance and code-review requirements. |
 
 ## 10. Environment
@@ -234,6 +256,8 @@ Python 3.10+. Notebook 01 installs what it needs: `pandas pyarrow openpyxl odfpy
 "laspy[lazrs]" pypdf python-docx beautifulsoup4 lxml pillow duckdb`. Planned: `ifcopenshell`, an OCR engine
 (PaddleOCR or Tesseract), `sentence-transformers` (embeddings/reranker), `vllm` or `transformers` for Qwen3.5-2B.
 Notebook 02 adds: `rapidocr-onnxruntime` (OCR, pip-only, no system binary) and `ifcopenshell` (optional, see §9).
+Notebook 04 needs the **Ollama app** running with `ollama pull qwen3.5:2b` (≈3 GB). Optional: `ollama pull bge-m3` for
+multilingual retrieval (notebook 03 §5). No extra Python packages (the Ollama client uses `urllib`).
 Disk: processed data ≈ 135 MB on top of 1.2 GB raw.
 
 ## 11. Working rules for agents
@@ -247,9 +271,10 @@ Disk: processed data ≈ 135 MB on top of 1.2 GB raw.
 - Use `citytools` for any computation the answer depends on; never let the LLM do arithmetic or geometry.
 - New tools return `ToolResult(value, unit, evidence, notes, data)` with a citeable locator, get a one-line docstring
   (it becomes the tool card), and a check in `02_tools.ipynb`.
+- `questions()` is indexed by `ID` *and* has an `ID` column: `reset_index(drop=True)` before merging on `ID`.
 - Pandas gotcha: `itertuples()` renames columns that start with `_` (`_line`, `_fid`); use `to_dict("records")` or `row["_line"]`.
 - Python 3.10 target: no same-type quotes inside f-strings (`f"{r["x"]}"` is a SyntaxError on 3.10; use `r['x']`).
-- `AGENTS.md` has been overwritten twice by a stale copy (an editor tab holding an old version). Reload it from disk before editing; never save an old buffer over it.
+- `AGENTS.md` has been overwritten **four times** by a stale copy (an editor tab holding an old version). Reload it from disk before editing; never save an old buffer over it.
 
 ## 12. Eval set spec (`02b_eval_set.ipynb`)
 
@@ -345,4 +370,46 @@ aliases, claim, anchors[{src, file, loc}]), `qtype`, `template_id`, `seed`, `gen
 
 To add a template: write `fn(rng) -> (question, answer, evidence_lines, [Element], qtype, source_ids[, context])`
 using citytools only, add it to `TEMPLATES` with a weight, rerun `02b_eval_set.ipynb` (all checks must pass).
+
+## 15. Retrieval (`citytools.retrieve`, `data/index`)
+
+```python
+from citytools import retrieve
+retrieve.build_index(force=False)                      # data/index/units.parquet (1,896 units)
+hits = retrieve.search(pack_id, question, k=8)         # DataFrame: kind, source_id, file, locator, text, score, named
+ctx  = retrieve.context(pack_id, question, extra=context_column)   # {'text','hits','guides','sources','sheets'}
+```
+
+- Unit kinds: `guide` (pinned, excluded from search), `text`, `sheet_card`, `sheet_rows`, `note`, `table_card`,
+  `layer_card`, `asset_card`. Every unit has a citeable `locator` (e.g. `bus03.ods, Notes, note 1`).
+- Context layout: pack guides → source list → sheet directory (spreadsheet packs) → retrieved units, within
+  `budget_chars` (default 9,000 for units). Pass the question's Context column as `extra`.
+- Dense mode: `pip install sentence-transformers`, set `CITYTOOLS_EMBED_MODEL` (default `intfloat/multilingual-e5-small`),
+  then `search(..., mode="hybrid")`; embeddings cache to `data/index/emb_*.npy`. Not yet evaluated (no HF access in the build sandbox).
+- Rebuild the index (`build_index(force=True)`) after re-running notebook 01.
+
+## 16. QA loop (`src/qaloop`, notebook 04)
+
+```python
+from qaloop import agent, llm, runner, submission
+LLM = llm.OllamaLLM("qwen3.5:2b")                      # LLM.available(), LLM.info() -> digest, parameter_count
+res = agent.answer_question(question_row, LLM)          # row needs ID, Question, Context, pack_id
+d = runner.run_dir("pilot_YYYYMMDD"); runner.write_config(d, LLM, "eval_core pilot")
+ans = runner.run(df, LLM, d)                            # resumable: skips IDs already in d/answers.jsonl
+sc  = runner.score(ans, eval_df, d)                     # local score, budget stats, by template / element kind
+submission.write({ID: {"answer": ..., "evidence": [...]}}, path); submission.validate(path)
+```
+
+- **Budget** (`llm.Budget`): every model call is charged — steps, forced final, plain-text fallback, `map_look` vision.
+  ≤ 15 calls, ≤ 12,000 generated tokens; `num_predict` is capped by the tokens left.
+- **Agent** (`agent.py`): `SYSTEM` prompt rules (tools for every number, follow guides + Context, Yes/No first, say
+  when sources cannot answer, correct wrong premises); `MAX_TOOL_STEPS = 9`, `STEP_TOKENS = 450`, `FINAL_TOKENS = 600`.
+- **Tools** (`tools.py`): calc, grep, pdf_page · sheet_view, cell, lookup, find_cells, note · columns, find_rows, count,
+  compare_keys, sql (read-only, pack tables only) · area, distance, validity · raster_classes, raster_compare,
+  surface_height · points_by_class · gtfs_services, gtfs_stops, gtfs_journey, gtfs_pathway · ifc_count · bag_roofs ·
+  map_find, map_look (vision on a crop, one model call). Add a tool with `@tool(name, doc, args, families)`.
+- **Run folders** `eval/runs/<name>/`: `config.json` (model provenance, versions), `answers.jsonl` (answer, evidence,
+  calls, tokens, seconds, trace), `scores.json`, `scores_by_question.csv`, `scores_by_element.csv`.
+- Known gap: the DfT quality-report HTML still includes cookie-banner text in its first chunk (harmless; clean in
+  notebook 01's HTML parser when convenient).
 

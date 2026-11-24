@@ -91,7 +91,7 @@ def find(source_id: str, pattern: str, sheet: str | None = None, regex: bool = T
 
 def lookup(source_id: str, sheet: str, row_label: str, col_label: str, mode: str = "display",
            label_col: str = "A", header_row: int | None = None, after_row: int = 0,
-           cols: str | None = None) -> ToolResult:
+           cols: str | None = None, before_row: int | None = None) -> ToolResult:
     """Cell at the intersection of a row label (in label_col) and a column header.
 
     - after_row: start searching for the row label below this row (for repeated blocks, e.g. one per city).
@@ -109,7 +109,7 @@ def lookup(source_id: str, sheet: str, row_label: str, col_label: str, mode: str
         exact = s.str.lower() == str(label).strip().lower()
         return exact if exact.any() else s.str.contains(label, case=False, regex=True, na=False)
 
-    rows = df[(df.col == lc) & (df.row > after_row)]
+    rows = df[(df.col == lc) & (df.row > after_row) & (df.row < (before_row or 10 ** 9))]
     rows = rows[_match(rows.display, row_label)]
     if rows.empty:
         raise LookupError(f"row label {row_label!r} not found in {sheet}!{label_col} after row {after_row}")

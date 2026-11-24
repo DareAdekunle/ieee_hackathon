@@ -1,2 +1,15 @@
 _to_delete/
 data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.ipynb_checkpoints/
+
+# QA-loop run outputs (regenerate with notebooks/04_qa_loop.ipynb)
+eval/runs/

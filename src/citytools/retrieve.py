@@ -7,6 +7,7 @@ Units (one row each, all with a locator the answer can cite):
 - sheet_rows  blocks of ~40 row labels of a sheet, with row numbers (finds the row to look up)
 - note        one row of a Notes sheet ('bus03.ods, Notes, note 1')
 - table_card  CSV / GTFS / JSON-record tables: columns, counts, example values
+- table_values one per low-cardinality column: its distinct values with counts (finds the column that holds 'Stump')
 - layer_card  vector layers: CRS, feature count, geometry types, columns with example values
 - asset_card  on-demand files (rasters, LAZ, IFC, images, SQLite, NeTEx): profile from notebook 01
 
@@ -28,7 +29,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from .core import catalog_dir, data_dir, packs, processed, sources, src_file
+from .core import catalog_dir, data_dir, packs, processed, sources, src_file, src_path
 
 INDEX_DIR_NAME = "index"
 EMBED_MODEL = os.getenv("CITYTOOLS_EMBED_MODEL", "intfloat/multilingual-e5-small")
@@ -82,15 +83,26 @@ def _unit(source_id, kind, locator, text, title=None):
 
 
 def _text_units():
+    """Single-locator passages (see passages.py); falls back to the notebook-01 chunks if a file cannot be re-read."""
+    from . import passages
     out = []
+    S = sources()
     for p in sorted(processed("text").glob("*.jsonl")):
         sid = p.stem
-        if sid not in sources().index:
+        if sid not in S.index:
             continue
-        for line in open(p, encoding="utf-8"):
-            c = json.loads(line)
-            kind = "guide" if c.get("role") == "guide" else "text"
-            out.append(_unit(sid, kind, f"{c['file']}, {c['locator']}", c["text"]))
+        r = S.loc[sid]
+        kind = "guide" if r.role == "guide" else "text"
+        try:
+            ps = passages.passages(src_path(sid), r.ext)
+            if not ps:
+                raise ValueError("no text")
+            for loc, txt in ps:
+                out.append(_unit(sid, kind, f"{r.Original_File}, {loc}", txt))
+        except Exception:
+            for line in open(p, encoding="utf-8"):
+                c = json.loads(line)
+                out.append(_unit(sid, "guide" if c.get("role") == "guide" else "text", f"{c['file']}, {c['locator']}", c["text"]))
     return out
 
 
@@ -118,10 +130,15 @@ def _sheet_units():
             counts = d[d.row <= 15].groupby("row").size()
             hdr_row = int(counts.idxmax()) if len(counts) else 1
             hdr = d[d.row == hdr_row].sort_values("col")
-            title_txt = " | ".join(head[head.col == 1].display.astype(str).str[:200])
+            tr = [x for x in head[(head.col == 1) & (head.row < hdr_row)].display.astype(str).str[:200]
+                  if x.strip() and not _BOILER.search(x)]
+            title_txt = " | ".join(tr)
             hdr_txt = " | ".join(f"{c}={v}" for c, v in zip(hdr.cell, hdr.display.astype(str).str[:60]))
+            rl = d[(d.col == 1) & (d.row > hdr_row)].sort_values("row").display.astype(str).str.strip()
+            rl = list(dict.fromkeys(x[:40] for x in rl if x))
+            rows_txt = " | ".join(rl[:60]) + (f" | … ({len(rl)} labels)" if len(rl) > 60 else "")
             card = (f"Sheet {sheet} of {f}. {d.row.max()} rows x {d.col.max()} columns.\nTitle rows: {title_txt}\n"
-                    f"Header row {hdr_row}: {hdr_txt}")
+                    f"Header row {hdr_row}: {hdr_txt}\nRow labels (column A): {rows_txt}")
             out.append(_unit(sid, "sheet_card", f"{f}, sheet {sheet}", card, title=f"{f} · {sheet}"))
             labels = d[d.col <= 2].sort_values(["row", "col"])
             rows = sorted(labels.row.unique())
@@ -147,6 +164,35 @@ def _table_units():
         except Exception as e:                       # unreadable table: keep a stub so the file is still findable
             card = f"[{src_file(sid)}] table could not be summarised: {type(e).__name__}"
         out.append(_unit(sid, "table_card", f"{member}{src_file(sid)}, columns", card))
+        out += _value_units(sid, stem, p, member)
+    return out
+
+
+MAX_VALUE_COLS, MAX_DISTINCT = 400, 60
+
+
+def _value_units(sid, stem, path, member):
+    """One unit per low-cardinality column listing its distinct values with counts, so a question that names a value
+    ('Stump', 'Vacant tree pit', 'Quercus') finds the file and the column that holds it."""
+    import pyarrow.parquet as pq
+    out = []
+    try:
+        cols = [c for c in pq.ParquetFile(path).schema.names if not c.startswith("_")][:MAX_VALUE_COLS]
+    except Exception:
+        return out
+    for c in cols:
+        try:
+            s = pd.read_parquet(path, columns=[c])[c].astype(str).str.strip()
+        except Exception:
+            continue
+        vc = s[s != ""].value_counts()
+        if not 2 <= len(vc) <= MAX_DISTINCT:
+            continue
+        if vc.index.str.fullmatch(r"-?\d+(?:\.\d+)?").mean() > 0.9 and len(vc) > 12:       # numeric measure, not a category
+            continue
+        txt = f"[{src_file(sid)}] column {c}: {len(vc)} distinct values with counts (blank/missing: {int((s == '').sum())}). " + \
+              "; ".join(f"{v[:60]} ({n})" for v, n in vc.items())
+        out.append(_unit(sid, "table_values", f"{member}{src_file(sid)}, column {c}", txt[:1800], title=f"{src_file(sid)} · {c}"))
     return out
 
 
@@ -248,6 +294,8 @@ def _pack_bm25(pack_id: str):
     return u, _BM25([tokens(f"{t} {x}") for t, x in zip(u.title, u.text)])
 
 
+COVER_FRAC = 0.2
+EXTRA_WEIGHT = 0.3
 KIND_PRIOR = {"sheet_rows": 0.7, "note": 0.9}
 NAV_SHEETS = re.compile(r"sheet (?:Cover_Sheet|Table_of_Contents|Contents|Cover)\b", re.I)
 
@@ -265,41 +313,93 @@ def _priors(pack_id: str) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------------------------ dense (optional)
+# Backends (non-generative embedding models only):
+#   ollama               — local Ollama server, model CITYTOOLS_OLLAMA_EMBED (default bge-m3, multilingual)
+#   sentence-transformers — CITYTOOLS_EMBED_MODEL (default intfloat/multilingual-e5-small)
+# CITYTOOLS_EMBED_BACKEND = ollama | sentence-transformers | auto (default: ollama if it serves the model, else ST)
+EMBED_BACKEND = os.getenv("CITYTOOLS_EMBED_BACKEND", "auto")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+OLLAMA_EMBED = os.getenv("CITYTOOLS_OLLAMA_EMBED", "bge-m3")
+DEFAULT_MODE = os.getenv("CITYTOOLS_RETRIEVAL_MODE", "bm25")       # switch to 'hybrid' only after notebook 03 shows a gain
 _ENC = None
 
 
-def dense_available() -> bool:
+def _ollama_post(path, payload, timeout=600):
+    import urllib.request
+    req = urllib.request.Request(OLLAMA_HOST + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+@lru_cache(maxsize=1)
+def _ollama_has_embedder() -> bool:
     try:
-        import sentence_transformers  # noqa: F401
-        return True
+        import urllib.request
+        with urllib.request.urlopen(OLLAMA_HOST + "/api/tags", timeout=5) as r:
+            names = [m["name"] for m in json.loads(r.read()).get("models", [])]
+        return any(n == OLLAMA_EMBED or n.split(":")[0] == OLLAMA_EMBED for n in names)
     except Exception:
         return False
 
 
-def _encoder():
-    global _ENC
-    if _ENC is None:
-        from sentence_transformers import SentenceTransformer
-        _ENC = SentenceTransformer(EMBED_MODEL)
-    return _ENC
+def embed_backend() -> str | None:
+    """'ollama', 'sentence-transformers' or None (BM25 only)."""
+    if EMBED_BACKEND in ("ollama", "auto") and _ollama_has_embedder():
+        return "ollama"
+    if EMBED_BACKEND in ("sentence-transformers", "auto"):
+        try:
+            import sentence_transformers  # noqa: F401
+            return "sentence-transformers"
+        except Exception:
+            return None
+    return None
+
+
+def dense_available() -> bool:
+    return embed_backend() is not None
+
+
+def embed_model_name() -> str | None:
+    b = embed_backend()
+    return {"ollama": f"ollama:{OLLAMA_EMBED}", "sentence-transformers": EMBED_MODEL}.get(b)
+
+
+def _encode(texts: list[str], kind: str) -> np.ndarray:
+    """L2-normalised embeddings; kind = 'query' or 'passage' (e5 models need those prefixes; bge-m3 does not)."""
+    b = embed_backend()
+    if b == "ollama":
+        out = []
+        for i in range(0, len(texts), 64):
+            r = _ollama_post("/api/embed", {"model": OLLAMA_EMBED, "input": [t[:4000] for t in texts[i:i + 64]]})
+            out += r["embeddings"]
+        e = np.asarray(out, np.float32)
+    elif b == "sentence-transformers":
+        global _ENC
+        if _ENC is None:
+            from sentence_transformers import SentenceTransformer
+            _ENC = SentenceTransformer(EMBED_MODEL)
+        pre = f"{kind}: " if "e5" in EMBED_MODEL.lower() else ""
+        e = _ENC.encode([pre + t for t in texts], batch_size=64, normalize_embeddings=False, show_progress_bar=len(texts) > 100)
+    else:
+        raise RuntimeError("no embedding backend available")
+    return e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-12)
 
 
 @lru_cache(maxsize=1)
 def unit_embeddings() -> np.ndarray | None:
-    """Embeddings of every unit (cached to data/index/emb_<model>.npy, keyed by the units file hash)."""
-    if not dense_available():
+    """Embeddings of every unit, cached to data/index/emb_<model>_<units-hash>.npy."""
+    name = embed_model_name()
+    if name is None:
         return None
     u = units()
     key = hashlib.md5("".join(u.unit_id).encode()).hexdigest()[:10]
-    p = index_dir() / f"emb_{EMBED_MODEL.replace('/', '_')}_{key}.npy"
+    p = index_dir() / f"emb_{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}_{key}.npy"
     if p.exists():
         return np.load(p)
     try:
-        enc = _encoder()
+        e = _encode([f"{t}\n{x[:1500]}" for t, x in zip(u.title, u.text)], "passage")
     except Exception:
-        return None                                  # model not downloadable here: BM25 only
-    texts = [f"passage: {t}\n{x[:1500]}" for t, x in zip(u.title, u.text)]
-    e = enc.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=True)
+        return None                                  # backend unreachable: BM25 only
     np.save(p, e.astype(np.float32))
     return e
 
@@ -311,8 +411,7 @@ def _dense_scores(pack_id: str, query: str):
     u_all = units()
     ids = set(packs().loc[pack_id, "source_ids"])
     idx = np.where(u_all.source_id.isin(ids).values)[0]
-    q = _encoder().encode([f"query: {query}"], normalize_embeddings=True)[0]
-    return e[idx] @ q
+    return e[idx] @ _encode([query], "query")[0]
 
 
 # ------------------------------------------------------------------------------------------------ search
@@ -327,15 +426,22 @@ def _named_file_boost(u: pd.DataFrame, query: str) -> np.ndarray:
 
 
 def search(pack_id: str, query: str, k: int = 8, kinds: list[str] | None = None, mode: str = "auto",
-           exclude_guides: bool = True, max_per_source: int | None = None) -> pd.DataFrame:
-    """Top-k units of a pack for a query. mode: 'bm25', 'dense', 'hybrid' or 'auto' (hybrid when dense is available).
+           exclude_guides: bool = True, max_per_source: int | None = None, extra: str = "") -> pd.DataFrame:
+    """Top-k units of a pack for a query. mode: 'bm25', 'dense', 'hybrid', or 'auto' (= CITYTOOLS_RETRIEVAL_MODE,
+    default bm25). Dense/hybrid fall back to BM25 when no embedding backend is available.
 
     Guides are excluded by default because context() pins them anyway."""
+    if mode == "auto":
+        mode = DEFAULT_MODE
     u, bm = _pack_bm25(pack_id)
-    s_bm = bm.scores(tokens(query)) * _priors(pack_id)
-    boost = _named_file_boost(u, query)
-    s_dense = _dense_scores(pack_id, query) if mode in ("dense", "hybrid", "auto") else None
-    use = "bm25" if s_dense is None else ("dense" if mode == "dense" else "hybrid" if mode in ("hybrid", "auto") else "bm25")
+    s_bm = bm.scores(tokens(query))
+    if extra:                                             # the Context column shares boilerplate with guides: weight it low
+        s_bm = s_bm + EXTRA_WEIGHT * bm.scores(tokens(extra))
+    s_bm = s_bm * _priors(pack_id)
+    boost = _named_file_boost(u, f"{query} {extra}")
+    query = f"{query} {extra}".strip()
+    s_dense = _dense_scores(pack_id, query) if mode in ("dense", "hybrid") else None
+    use = "bm25" if s_dense is None else ("dense" if mode == "dense" else "hybrid")
     if use == "bm25":
         score = s_bm * (1 + 0.5 * boost)
     elif use == "dense":
@@ -349,7 +455,35 @@ def search(pack_id: str, query: str, k: int = 8, kinds: list[str] | None = None,
         out = out[out.kind != "guide"]
     if kinds:
         out = out[out.kind.isin(kinds)]
-    return _diversify(out.sort_values("score", ascending=False), k, max_per_source)
+    out = out.sort_values("score", ascending=False)
+    out = _collapse_twins(out)
+    return _diversify(out, k, max_per_source)
+
+
+def _collapse_twins(ranked: pd.DataFrame) -> pd.DataFrame:
+    """Keep the best-ranked copy of content that is identical across files (same sheet in .ods and .xlsx, same table in
+    .csv and .json); the others are listed in `twins` so the context can still name them."""
+    sig = [_signature(t, f) if kd in ("sheet_card", "table_card", "text", "note") else None
+           for t, f, kd in zip(ranked.text, ranked.file, ranked.kind)]
+    first, drop, twins = {}, [], {}
+    for i, (idx, sg) in enumerate(zip(ranked.index, sig)):
+        if sg is None:
+            continue
+        if sg in first and ranked.at[idx, "source_id"] != ranked.at[first[sg], "source_id"]:
+            drop.append(idx); twins.setdefault(first[sg], []).append(f"{ranked.at[idx, 'source_id']} | {ranked.at[idx, 'locator']}")
+        else:
+            first.setdefault(sg, idx)
+    out = ranked.drop(index=drop).copy()
+    out["twins"] = [twins.get(i, []) for i in out.index]
+    return out
+
+
+def _signature(text: str, file: str) -> str:
+    """Content fingerprint that ignores the file name, so the .ods and .xlsx (or .csv and .json) copy of one table collide."""
+    t = _fold(str(text).lower()).replace(_fold(file.lower()), " ")
+    stem = re.sub(r"\.[a-z0-9]+$", "", _fold(file.lower()))
+    t = t.replace(stem, " ")
+    return hashlib.md5(re.sub(r"[^a-z0-9]+", "", t)[:1500].encode()).hexdigest()
 
 
 def _diversify(ranked: pd.DataFrame, k: int, max_per_source: int | None) -> pd.DataFrame:
@@ -360,12 +494,36 @@ def _diversify(ranked: pd.DataFrame, k: int, max_per_source: int | None) -> pd.D
     for f in ranked[ranked.named].file.unique():
         i = ranked[ranked.file == f].index[0]
         picked.append(i); per[ranked.at[i, "source_id"]] += 1
+    # Top-ranked units first (all but the last `slots` places), then source coverage: each source not yet shown
+    # contributes its best unit when that scores >= COVER_FRAC of the best (answers often need several files, and
+    # single-locator passages would otherwise crowd the others out), then the remaining ranks.
+    top = float(ranked.score.max()) if len(ranked) else 0.0
+    slots = max(1, math.ceil(k / 3))
+    head = k - slots
+    for i, r in ranked.iterrows():
+        if len(picked) >= head:
+            break
+        if i in picked or (r.kind != "sheet_card" and per[r.source_id] >= cap):
+            continue
+        picked.append(i)
+        if r.kind != "sheet_card":
+            per[r.source_id] += 1
+    for i, r in ranked.iterrows():
+        if len(picked) >= k or top <= 0:
+            break
+        if i in picked or per[r.source_id] > 0 or r.score < COVER_FRAC * top:
+            continue
+        picked.append(i); per[r.source_id] += 1
     for i, r in ranked.iterrows():
         if len(picked) >= k:
             break
-        if i in picked or per[r.source_id] >= cap:
+        if i in picked:
             continue
-        picked.append(i); per[r.source_id] += 1
+        if r.kind != "sheet_card" and per[r.source_id] >= cap:      # sheet cards are one-per-sheet already: no file cap
+            continue
+        picked.append(i)
+        if r.kind != "sheet_card":
+            per[r.source_id] += 1
     if len(picked) < k:                                   # pack too small for the cap: fill with the rest
         picked += [i for i in ranked.index if i not in picked][: k - len(picked)]
     return ranked.loc[picked[:k]].sort_values("score", ascending=False).reset_index(drop=True)
@@ -376,6 +534,10 @@ def source_list(pack_id: str) -> str:
     """One line per pack source: ID · file · family · role (what the model can cite and which tool reads it)."""
     s = sources().loc[list(packs().loc[pack_id, "source_ids"])]
     return "\n".join(f"- {r.Source_ID} · {r.Original_File} · {r.family} · {r.role}" for r in s.itertuples())
+
+
+_BOILER = re.compile(r"worksheet contains|shorthand is used|^Table [A-Z0-9]+$|Department for Transport statistics|"
+                     r"Accredited Official Statistics|refer to notes|^This (?:table|sheet)", re.I)
 
 
 def sheet_directory(pack_id: str, title_chars: int = 110) -> str:
@@ -396,7 +558,10 @@ def sheet_directory(pack_id: str, title_chars: int = 110) -> str:
             a = d[(d.col == 1)].sort_values("row")
             title = str(a.display.iloc[0]) if len(a) else ""
             unit = next((str(x) for x in a.display.head(10) if re.search(r"\((?:[^)]*)\)\s*$", str(x))), "")
-            lines.append(f"- {sid} · {src_file(sid)} · sheet {sh} · {title[:title_chars]}" + (f" · unit: {unit[:40]}" if unit and unit != title else ""))
+            yrs = [int(m.group(0)) for x in a.display.astype(str) for m in [re.match(r"^(19|20)\d{2}\b", x.strip())] if m]
+            span = f" · rows: {min(yrs)}…{max(yrs)}" if len(yrs) >= 3 else ""
+            lines.append(f"- {sid} · {src_file(sid)} · sheet {sh} · {title[:title_chars]}" +
+                         (f" · unit: {unit[:40]}" if unit and unit != title else "") + span)
     return "\n".join(lines)
 
 
@@ -409,15 +574,22 @@ def context(pack_id: str, question: str, extra: str = "", k: int = 8, budget_cha
     from .text import guides
     g = guides(pack_id, max_chars=guide_chars)
     srcs = source_list(pack_id)
-    hits = search(pack_id, f"{question} {extra}".strip(), k=k)
-    blocks, used = [], 0
+    if any(sources().loc[s, "family"] == "spreadsheet" for s in packs().loc[pack_id, "source_ids"]):
+        k = max(k, 12)                                   # spreadsheet packs: many near-identical sheets
+    hits = search(pack_id, question, k=k, extra=extra)
+    blocks, used, rest = [], 0, []
     for r in hits.itertuples():
         b = f"[{r.kind}] {r.source_id} | {r.locator}\n{r.text.strip()}"
+        if r.twins:
+            b += "\n(identical content also in: " + "; ".join(r.twins[:3]) + ")"
+        if r.kind == "sheet_card" and len(b) > 900:          # keep cards compact so more sheets fit the budget
+            b = b[:900] + " …"
         if used + len(b) > budget_chars and blocks:
-            b = b[: max(0, budget_chars - used)]
-            if len(b) < 200:
-                break
+            rest.append(f"- [{r.kind}] {r.source_id} | {r.locator}")   # over budget: still name it
+            continue
         blocks.append(b); used += len(b)
+    if rest:
+        blocks.append("Also relevant (not shown; open with a tool):\n" + "\n".join(rest))
     sd = sheet_directory(pack_id)[:directory_chars]
     txt = ("## Pack guides (organiser conventions — follow them)\n" + g + "\n\n## Sources in this pack\n" + srcs +
            (("\n\n## Spreadsheet sheets in this pack\n" + sd) if sd else "") +

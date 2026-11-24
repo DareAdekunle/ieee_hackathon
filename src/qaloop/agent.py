@@ -1,0 +1,630 @@
+"""The answering loop for one question.
+
+  context (guides, sources, sheet directory, retrieved units)  ← citytools.retrieve
+  → up to MAX_TOOL_STEPS model calls, each returning one JSON action: a tool call or the final answer
+  → tools compute exact values (the model never does arithmetic)
+  → final answer text + evidence lines assembled from the tools actually used and the units the model cited
+
+Every model call is charged to the per-question Budget (≤ 15 calls, ≤ 12,000 generated tokens).
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from citytools import records, retrieve, sheetrank
+from citytools.core import Evidence, ToolResult, sources, src_file
+
+from . import tools as T
+from .llm import Budget, BudgetExceeded
+
+MAX_TOOL_STEPS = 9          # tool calls before the answer is forced (leaves room for final + retries + vision)
+STEP_TOKENS = 600
+FINAL_TOKENS = 600
+
+SYSTEM = """You answer questions for city officials using ONLY the supplied sources and tools.
+
+How to work
+- Read the pack guides and the question's Context first: they fix conventions (stored vs displayed values,
+  coordinate system, rounding, inclusive bounds, what counts).
+- Get every number from a tool. Never do arithmetic yourself: use `calc` on earlier results ($1, $2 …).
+- Use the exact source IDs from the source list and exact sheet names from the sheet directory.
+- For spreadsheets, use the sheet marked USE under "Most likely sheet" unless a tool shows it lacks the data;
+  then try the listed alternatives.
+- One tool call per step. When you have what you need, give the final answer.
+
+Final answer rules
+- Start with the direct answer. For yes/no questions start with "Yes" or "No".
+- Give each requested number with its unit and the rounding the Context asks for.
+- If the sources cannot answer (missing year, blank field, not covered), say so plainly — do not estimate.
+- Correct a wrong premise (e.g. a code that means "not applicable" is not zero; a pixel count is not a tree count).
+- 1–4 sentences. No speculation, no information that the tools did not return.
+
+Reply with ONE JSON object, keys in this order:
+{"action": "<tool name or final>", "args": {<tool arguments>}, "answer": "<only when action is final>",
+ "cite": ["<locators of retrieved material you relied on>"], "thought": "<at most 20 words>"}
+
+Example (schematic): compare 2025 with 2019 as a percentage for places X and Y in a workbook.
+  {"action": "lookup_many", "args": {"source_id": "SRC_…", "sheet": "<the USE sheet>", "row_labels": ["2019", "2025"], "col_labels": ["X", "Y"], "compare": "share", "base": "2019"}, "thought": "values and each place's 2025 as % of its 2019"}
+  → [1]…[4] the four cells, [5] X: 2025 as % of 2019 = 82.85, [6] Y: 2025 as % of 2019 = 87.6; closest to its 2019 level: Y
+  {"action": "final", "answer": "In 2025 X was at 82.85% of its 2019 total and Y at 87.60%, so Y was closer to its 2019 total.", "cite": [], "thought": "done"}
+(compare/calc: pct_change = % change from base; share = value as % of base. Use the tool's "closest"/"highest" line
+ for the conclusion — do not judge numbers yourself.)
+- "X per Y" / averages / ratios: get X and Y with separate lookups (they can be on different sheets: see the
+  alternatives), then `calc` op=ratio with a=$X, b=$Y. Billions/millions are converted by calc itself.
+- If a block "Computed by code" or "Records for identifiers" already holds the numbers or rows you need (a record
+  block states "(N rows match)"), answer from it directly with action final; do not call calc on text or IDs.
+- Use `count` to count rows/features; `calc` only takes numbers or $n results.
+- A cell showing a marker such as [z] is not a number: the lookup note says what the marker means — quote that meaning.
+- Sheets that are a STACK OF BLOCKS (one block per area, e.g. a city): pass block='<area>' to lookup / lookup_many.
+- If "Records for identifiers named in the question" are shown, they are the exact rows: use their field values
+  (a <blank> field is missing — say so), their column names for find_rows/area/distance, and cite their locators.
+If a tool returns an ERROR, read it (it lists valid labels/sheets) and change the arguments — never repeat a failed call.
+Never repeat a call that already succeeded: its result is already numbered ($n). Each step must get something new."""
+
+def _code_sheets(q) -> tuple[str, list]:
+    """Sheet choice is made in code (citytools.sheetrank), not by the model."""
+    try:
+        return sheetrank.block(q.pack_id, q.Question)
+    except Exception as e:                       # ranking must never stop a question
+        return "", [f"sheetrank error: {e}"]
+
+ACTION_SCHEMA = {          # key order matters: action/args are generated first, so a long thought cannot truncate them
+    "type": "object",
+    "properties": {"action": {"type": "string"}, "args": {"type": "object"}, "answer": {"type": "string"},
+                   "cite": {"type": "array", "items": {"type": "string"}}, "thought": {"type": "string", "maxLength": 200}},
+    "required": ["action"],
+}
+
+
+SHEET_TOOLS = {"lookup", "lookup_many", "cell", "sheet_view", "find_cells"}
+
+
+def _lock_target(q):
+    """(source_id, sheet) of the code-chosen sheet, or None (non-spreadsheet pack / no ranking)."""
+    try:
+        R = sheetrank.rank(q.pack_id, q.Question)
+        if len(R):
+            allowed = [(str(r.source_id), str(r.sheet)) for r in R.head(3).itertuples()]
+            return allowed[0] + (allowed,)
+    except Exception:
+        pass
+    return None
+
+
+def _fix_tool(name, args):
+    """lookup called with lists (row_labels / col_labels) is the multi-cell tool; calc(op='area' …) is the area tool."""
+    if name == "calc" and isinstance(args, dict) and str(args.get("op", "")).lower() in ("area", "distance", "count", "validity"):
+        args.pop("a", None); args.pop("b", None)
+        args["_op"] = args.pop("op")
+        return str(args.pop("_op")).lower()
+    if name == "lookup" and isinstance(args, dict) and ("row_labels" in args or "col_labels" in args) and "row_label" not in args:
+        return "lookup_many"
+    return name
+
+
+def _guard_args(name, args, valid_sources, lock, unlocked):
+    """Keep the model on the sheet that code chose, and repair mistyped source IDs.
+
+    - a source_id that is not in the pack is replaced by the closest valid one (one dropped character, as in
+      SRC_f90684ee468 for SRC_f9068c4ee468) or, for sheet tools, by the locked source;
+    - a sheet tool aimed at another sheet is redirected to the locked sheet until a call on the locked sheet has failed
+      (`unlocked`), which is when the alternatives become legitimate.
+    Returns (args, note or None)."""
+    import difflib
+    args = dict(args or {})
+    notes = []
+    sid = args.get("source_id")
+    if sid and sid not in valid_sources:
+        m = difflib.get_close_matches(str(sid), list(valid_sources), n=1, cutoff=0.85)
+        if m:
+            args["source_id"] = m[0]; notes.append(f"source_id {sid} → {m[0]}")
+        elif lock and name in SHEET_TOOLS:
+            args["source_id"] = lock[0]; notes.append(f"source_id {sid} → {lock[0]}")
+    if lock and name in SHEET_TOOLS and not unlocked:
+        sheet = args.get("sheet")
+        if sheet is not None and (args.get("source_id"), str(sheet)) not in lock[2]:
+            notes.append(f"sheet {args.get('source_id')}:{sheet} → {lock[0]}:{lock[1]} (not among the top sheets chosen for this question)")
+            args["source_id"], args["sheet"] = lock[0], lock[1]
+    return args, ("; ".join(notes) or None)
+
+
+def _tidy(text: str) -> str:
+    """Tool text → answer text: long floats rounded HALF_UP to two decimals, bracketed units kept, odd unit labels shortened."""
+    from citytools.core import round_half_up
+    text = re.sub(r"(?<![\w.])(-?\d+\.\d{3,})(?![\w.])", lambda m: f"{round_half_up(float(m.group(1)), 2):,.2f}", text)
+    text = re.sub(r"(?:Energiankulutus|Asukasta kohti|[A-Z][\w ]+?) \(([^)]+)\)", r"\1", text)
+    return text
+
+
+def _from_results(used) -> str:
+    """Answer text built only from what the tools returned (used when the model's own answer cannot be traced)."""
+    lines, seen = [], set()
+    summaries = [r for r in used if r is not None and isinstance(r.value, str) and len(r.value) > 25 and ";" in r.value]
+    for r in (summaries[-2:] if summaries else used):
+        if r is None or r.value is None or r.value == "":
+            continue
+        v = str(r.value).strip()
+        if isinstance(r.value, float):
+            v = f"{r.value:g}"
+        t = v + (f" {r.unit}" if r.unit and isinstance(r.value, (int, float)) else "")
+        t = _tidy(t)
+        if t[:300] not in seen and not t.startswith("ERROR"):
+            seen.add(t[:300]); lines.append(t[:300])
+    if not lines:
+        return "The supplied sources and tools did not return a value that answers this question."
+    return "Per the supplied sources: " + "; ".join(lines[:6]) + "."
+
+
+FILE_WORDS = {"geopackage": ("gpkg",), "gpkg": ("gpkg",), "geojson": ("geojson",), "shapefile": ("shp", "zip"),
+              "csv": ("csv",), "workbook": ("ods", "xlsx", "xls"), "spreadsheet": ("ods", "xlsx", "xls"), "excel": ("xlsx", "xls"),
+              "pdf": ("pdf",), "ifc": ("ifc",), "laz": ("laz",), "geotiff": ("tif", "tiff"), "raster": ("tif", "tiff"),
+              "json": ("json",), "xml": ("xml",), "gtfs": ("zip", "txt")}
+
+
+def _file_hints(q) -> str:
+    """'the GeoPackage' / 'the CSV' in a question → the pack's files of that type (the model picked the wrong CSV before)."""
+    ql = str(q.Question).lower()
+    S = sources().loc[list(packs_ids(q.pack_id))]
+    lines = []
+    for w, exts in FILE_WORDS.items():
+        if re.search(rf"\b{re.escape(w)}\b", ql):
+            m = S[S.ext.str.lower().isin(exts) & (S.role != "guide")]
+            if 0 < len(m) <= 4:
+                lines.append(f"- '{w}' in the question → " + "; ".join(f"{r.Source_ID} · {r.Original_File}{_file_shape(r.Source_ID)}" for r in m.itertuples()))
+    return ("## Files the question refers to by type\n" + "\n".join(lines) + "\n\n") if lines else ""
+
+
+def _file_shape(sid) -> str:
+    """' (1571 rows; reference, x, y, …)' so 'the point CSV' can be told from the group CSV."""
+    try:
+        import pyarrow.parquet as pq
+        from citytools.core import processed
+        for p in sorted(processed("tables").glob(f"{sid}*.parquet")) + sorted(processed("vector").glob(f"{sid}__*.parquet")):
+            f = pq.ParquetFile(p)
+            cols = [c for c in f.schema.names if not c.startswith("_")][:7]
+            return f" ({f.metadata.num_rows} rows; columns: {', '.join(cols)})"
+    except Exception:
+        pass
+    return ""
+
+
+def packs_ids(pack_id):
+    from citytools.core import packs
+    return packs().loc[pack_id, "source_ids"]
+
+
+def _observe(st, used, n, name, r):
+    """Register a tool result (one numbered result per cell for multi-cell tools) and return (observation text, result)."""
+    parts = r.data.get("_parts") if isinstance(r.data, dict) else None
+    if parts:
+        lines = [f"[{n}…] {name} → {r.value}"]
+        if r.notes:
+            lines.append("   adjusted: " + "; ".join(map(str, r.notes))[:300])
+        for label, pr in parts:
+            if isinstance(pr, str):
+                lines.append(f"   {label}: {pr}")
+                continue
+            st.results.append(pr); used.append(pr)
+            m = len(st.results)
+            loc = pr.evidence[0].locator if pr.evidence else ""
+            nt = "; ".join(x for x in pr.notes if not x.startswith(("row '", "display value", "row/column labels were swapped")))[:160]
+            lines.append(f"   [{m}] {label} = {pr.value!r} · {loc}" + (f" · {nt}" if nt else ""))
+        r = ToolResult(r.value, None, r.evidence)
+        used.append(r)                                 # the summary line is what the fallback answer quotes
+        return "\n".join(lines), r
+    st.results.append(r)
+    used.append(r)
+    return T.observation(n, name, r), r
+
+
+def _ranges(vals) -> str:
+    vals = sorted({int(v) for v in vals})
+    out, i = [], 0
+    while i < len(vals):
+        j = i
+        while j + 1 < len(vals) and vals[j + 1] == vals[j] + 1:
+            j += 1
+        out.append(str(vals[i]) if i == j else f"{vals[i]}–{vals[j]}")
+        i = j + 1
+    return ", ".join(out)
+
+
+def _sheet_years(sid, sheet) -> set:
+    """Years the sheet actually has: year-like column-A labels and year headers (stacked-block sheets: block headers)."""
+    from citytools import cells as _c
+    d = _c._cells(sid); d = d[d.sheet == sheet]
+    disp = d.display.astype(str).str.strip()
+    yr = r"(?:19|20)\d{2}"
+    first = d[(d.col == 1) & disp.str.fullmatch(yr + r"(?:\s*[/-]\s*\d{2,4})?")]
+    heads = d[(d.col >= 2) & disp.str.fullmatch(yr)]
+    if sheetrank.blocks(sid, sheet):
+        heads = heads[heads.col < 30]
+    return {int(str(v)[:4]) for v in list(first.display) + list(heads.display)}
+
+
+def _auto_lookup(q, st, lock, used):
+    """Code makes the obvious first lookup on the chosen sheet from the question's own years and labels, so the model
+    starts from verified numbers instead of guessing a call. Returns (prompt block, trace entry, ready)."""
+    if not lock:
+        return "", None, False
+    sid, sheet = lock[0], lock[1]
+    try:
+        years, names = sheetrank.question_entities(q.pack_id, q.Question)
+        B = sheetrank.blocks(sid, sheet)
+        years = [str(y) for y in sorted(years)]
+        labels = list(sorted(names, key=len, reverse=True))
+        have = _sheet_years(sid, sheet)
+        missing = [y for y in years if have and int(y) not in have]
+        head = ""
+        if missing:
+            head = (f"## NOT IN THE CHOSEN SHEET\nThe question names year(s) {missing}, but sheet {sheet} only has "
+                    f"{_ranges(have)}. If the question asks for that year, the workbook cannot answer it: say so plainly, "
+                    "state which years it does cover, and do not estimate or substitute another year.\n\n")
+            years = [y for y in years if y not in missing]
+        if B:
+            areas = {b["label"] for b in B}
+            args = {"source_id": sid, "sheet": sheet, "row_labels": [], "col_labels": years,
+                    "block": [a for a in areas if sheetrank._norm_label(a) in names]}
+            if not args["block"]:
+                args["block"] = [a for a in areas if sheetrank.area_label(q.Question, [a]) == a][:1]
+            if re.search(r"\b(?:four|4|all|each|individual)\b[^.?]{0,25}municipalit|municipalities", q.Question, re.I):
+                args["block"] = list(dict.fromkeys(args["block"] + [a for a in areas if a.upper() != "PKS"] + ["PKS"]))
+            if not args["block"] or not years:
+                return head, ({"action": "auto_lookup", "note": "missing year"} if head else None), bool(head)
+        else:
+            from citytools import cells as _cells
+            d_ = _cells._cells(sid); texts = d_[d_.sheet == sheet].display.astype(str).tolist()
+            for m_ in sheetrank._PHRASE.finditer(q.Question):          # 'rest of England' → 'England outside London'
+                al = sheetrank.aliases(m_.group(0), texts)[:1]
+                if al:
+                    ph = sheetrank._norm_label(m_.group(0))
+                    labels = [x for x in labels if x not in ph and f" {x} " not in f" {ph} "] + [al[0]]
+            if not years or not labels:
+                return head, ({"action": "auto_lookup", "note": "missing year"} if head else None), bool(head)
+            args = {"source_id": sid, "sheet": sheet, "row_labels": years, "col_labels": labels[:6]}
+        n = len(st.results) + 1
+        r = T.run(st, "lookup_many", args)
+        obs, _ = _observe(st, used, n, "lookup_many", r)
+        blocks_txt = obs[:2500]
+        # files named in the question: the same lookup on each named file's best sheet (e.g. km from bus03, journeys from bus01)
+        if not B:
+            ql = q.Question.lower()
+            R = sheetrank.rank(q.pack_id, q.Question)
+            for f in dict.fromkeys(R.file):
+                if f != src_file(sid) and f.lower() in ql:
+                    row = R[R.file == f].iloc[0]
+                    try:
+                        a2 = dict(args, source_id=str(row.source_id), sheet=str(row.sheet))
+                        n2 = len(st.results) + 1
+                        r2 = T.run(st, "lookup_many", a2)
+                        o2, _ = _observe(st, used, n2, "lookup_many", r2)
+                        blocks_txt += f"\n(also on {f}, sheet {row.sheet})\n" + o2[:1200]
+                    except Exception:
+                        pass
+        block = head + ("## Computed by code (verified lookups on the chosen sheet from the question's own years and labels; "
+                        "use these values — look up more only if something else is needed)\n" + blocks_txt + "\n\n")
+        return block, {"action": "auto_lookup", "args": args, "value": str(r.value)[:200]}, False
+    except Exception as e:
+        return "", {"action": "auto_lookup", "error": f"{type(e).__name__}: {str(e)[:200]}"}, False
+
+
+def _parse(txt: str) -> dict | None:
+    txt = txt.strip()
+    try:
+        return json.loads(txt)
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return None
+    return None
+
+
+def _clean_answer(a: str) -> str:
+    a = re.sub(r"(?m)^\s*#+\s*", "", str(a)).strip()           # no Markdown headings inside an answer
+    a = re.sub(r"\s*\n\s*", " ", a)
+    return a[:1500] or "The supplied sources do not allow this question to be answered."
+
+
+def _cited_units(cites, hits, guides_src):
+    """Map the model's 'cite' strings to retrieved units (by locator) → evidence lines."""
+    out = []
+    if not cites:
+        return out
+    for c in cites:
+        c = str(c).strip()
+        if not c:
+            continue
+        m = hits[hits.locator.str.lower() == c.lower()]
+        if m.empty:
+            m = hits[hits.locator.str.lower().str.contains(re.escape(c.lower()[:60]), regex=True)]
+        if not m.empty:
+            r = m.iloc[0]
+            out.append(Evidence(r.source_id, r.locator, ""))
+        elif c in guides_src:
+            out.append(Evidence(c, src_file(c), "pack guide"))
+    return out
+
+
+def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: bool = False) -> dict:
+    """q: a row with ID, Question, Context, pack_id. Returns answer, evidence lines, budget use and a trace."""
+    t0 = time.time()
+    budget = budget or Budget()
+    ctx = retrieve.context(q.pack_id, q.Question, extra=q.Context, k=k)
+    st = T.QState(pack_id=q.pack_id, llm=llm, budget=budget, context=str(q.Context), question=str(q.Question))
+    menu = T.menu(st)
+    names = {t.name for t in menu}
+    schema = dict(ACTION_SCHEMA)
+    schema["properties"] = dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": sorted(names) + ["final"]})
+    # when the answer is forced, constrained decoding only allows action "final" with an answer
+    final_schema = {"type": "object", "required": ["action", "answer"],
+                    "properties": dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": ["final"]})}
+    plan_block, plan = _code_sheets(q)
+    try:
+        rec_block, rec_ev = records.block(q.pack_id, q.Question)
+    except Exception as e:                       # linking must never stop a question
+        rec_block, rec_ev = "", []
+        plan = list(plan) + [f"records error: {e}"]
+    lock, unlocked = _lock_target(q), False
+    used: list = []
+    auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
+    user = (f"QUESTION: {q.Question}\n\nCONTEXT: {q.Context}\n\n{rec_block}{_file_hints(q)}{plan_block}{auto_block}{ctx['text']}\n\n"
+            f"## Tools\n{T.menu_text(menu)}\n\nReturn one JSON action.")
+    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+    trace, final, cites = ([auto_trace] if auto_trace else []), None, []
+    guides_src = set(sources().loc[list(st.source_ids)].query("role == 'guide'").Source_ID)
+    bad_json = 0
+    failed_calls, consecutive_errors = set(), 0
+    done_calls, repeats = {}, 0
+    repairs_left = 1
+    # the code-made lookup already computed the comparison the question asks for: answer from it, no tool detours
+    ql_ = str(q.Question).lower()
+    rec_ready = bool(rec_block.strip()) and bool(re.search(r"\bhow many\b|\bwhich zone types?\b", ql_)) and not re.search(
+        r"area|distance|\bdays\b|percent|share|metre|hectare|between|difference|sum|average|total of", ql_)
+    av = str(auto_trace.get("value", "")) if auto_trace else ""
+    plain_lookup = bool(re.fullmatch(r"(\d+) of \1 cells", av)) and not re.search(
+        r"percent|%|share|change|differen|rise|rose|fell|increase|decrease|average|per journey|ratio|sum\b|add up|compare|between|higher|lower|"
+        r"largest|smallest|highest|lowest|closest|which|how much more|how many more", ql_)
+    ready = missing_ready or rec_ready or plain_lookup or bool(
+        av and re.search(r"highest|closest|lowest|minus the sum", av) and "ERROR" not in av)
+    valid_src = set(st.source_ids)
+    try:
+        for step in range(MAX_TOOL_STEPS + 2):
+            forced = (step >= MAX_TOOL_STEPS or budget.calls_left <= 2 or budget.tokens_left < FINAL_TOKENS + 200
+                      or repeats >= 3 or (step == 0 and ready))
+            if forced:
+                msgs.append({"role": "user", "content": "Stop calling tools. Give the final answer now (action: final)." if not ready or step else
+                             "The blocks above ('Computed by code', 'NOT IN THE CHOSEN SHEET', 'Records for identifiers') already hold what this question needs. "
+                             "Answer from it now (action: final): every requested number with its unit, then the conclusion."})
+            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", schema=final_schema if forced else schema,
+                           max_tokens=FINAL_TOKENS if forced else STEP_TOKENS)
+            act = _parse(raw)
+            if act is None:
+                bad_json += 1
+                trace.append({"step": step, "error": "unparseable reply", "raw": raw[:300]})
+                if bad_json >= 2:
+                    break
+                msgs.append({"role": "user", "content": "Your reply was not valid JSON. Reply with one JSON object."})
+                continue
+            msgs.append({"role": "assistant", "content": json.dumps(act, ensure_ascii=False)})
+            cites += act.get("cite") or []
+            name = str(act.get("action", "")).strip()
+            if name == "final" and not forced and repairs_left > 0 and act.get("answer"):
+                allowed_now = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block] +
+                                          [m["content"] for m in msgs[2:] if m["role"] == "user"] + _cited_text(cites, ctx["hits"]))
+                bad_now = _unsupported(str(act["answer"]), allowed_now, _result_numbers(st.results))
+                if bad_now:
+                    repairs_left -= 1
+                    trace.append({"step": step, "action": "repair", "unsupported": bad_now, "draft": str(act["answer"])[:200]})
+                    msgs.append({"role": "user", "content": (
+                        f"Check: your draft contains numbers or dates that no tool returned: {bad_now[:8]}. Do not guess them. "
+                        "Compute each one with a tool now (calc for differences, days between dates, percentages; the earlier "
+                        "results are $1, $2 …), then give the final answer; if no tool can give it, leave it out.")})
+                    continue
+            if name == "final" or forced:
+                final = act.get("answer") or None          # forced but no answer -> plain-text fallback below
+                trace.append({"step": step, "action": "final", "forced": forced, "thought": str(act.get("thought", ""))[:300]})
+                break
+            n = len(st.results) + 1
+            name = _fix_tool(name, act.get("args"))
+            act["action"] = name
+            gargs, gnote = _guard_args(name, act.get("args"), valid_src, lock, unlocked)
+            if gnote:
+                act["args"] = gargs
+                trace.append({"step": step, "action": "guard", "note": gnote})
+            key = name + "|" + json.dumps(act.get("args") or {}, sort_keys=True, default=str)
+            if name == "calc" and isinstance(act.get("args"), dict):
+                for k_ in ("a", "b"):
+                    v_ = act["args"].get(k_)
+                    if isinstance(v_, str) and re.fullmatch(r"\$-?\d+(?:\.\d+)?", v_.strip()):
+                        lit = float(v_.strip()[1:])
+                        idx = [i for i, r_ in enumerate(st.results, 1) if r_ is not None and isinstance(r_.value, (int, float))
+                               and abs(float(r_.value) - lit) <= 1e-6 * max(1.0, abs(lit)) and i != lit]
+                        if idx and not (1 <= lit == int(lit) <= len(st.results)):
+                            act["args"][k_] = f"${idx[-1]}"          # keep the result's unit (billions, millions …)
+                key = name + "|" + json.dumps(act.get("args") or {}, sort_keys=True, default=str)
+            if name == "calc" and key not in failed_calls:
+                pool_text = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block] +
+                                       [m["content"] for m in msgs[2:] if m["role"] == "user"])
+                pool = _result_numbers(st.results) + [x for x, _ in _nums(_dates(pool_text)[1])]
+                lit = [v for k_, v in (act.get("args") or {}).items() if k_ in ("a", "b", "c", "values", "x", "y")
+                       for v in (v if isinstance(v, list) else [v])
+                       if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                made_up = [v for v in lit if not any(abs(abs(float(v)) - abs(y)) <= 0.5 * 10 ** (-2) + 1e-9 * abs(y) for y in pool)]
+                if made_up:
+                    failed_calls.add(key)
+                    n_ = len(st.results) + 1
+                    st.results.append(None)
+                    obs = (f"[{n_}] calc → ERROR: the number(s) {made_up} are not in any tool result or in the question. "
+                           "Never type a number from memory: get each one with lookup / lookup_many first, then use $n.")
+                    trace.append({"step": step, "action": "calc", "args": act.get("args"), "error": obs[:300]})
+                    msgs.append({"role": "user", "content": f"Observation {obs}\n\nNext JSON action."})
+                    consecutive_errors += 1
+                    continue
+            if key in failed_calls:
+                repeats += 1
+                st.results.append(None)
+                obs = (f"[{n}] {name} → SKIPPED: this exact call already failed. Change the arguments (see the earlier "
+                       "error for valid labels/sheets), use another tool, or give the final answer.")
+                trace.append({"step": step, "action": name, "args": act.get("args"), "error": "repeated failed call"})
+                msgs.append({"role": "user", "content": f"Observation {obs}\n\nNext JSON action."})
+                consecutive_errors += 1
+                continue
+            if key in done_calls:
+                repeats += 1
+                k0 = done_calls[key]
+                st.results.append(st.results[k0 - 1])
+                obs = (f"[{n}] {name} → REPEATED: identical to [{k0}] (same result, nothing new). Do not repeat calls. "
+                       "Get the next value you need (e.g. the other place or year) or give the final answer.")
+                trace.append({"step": step, "action": name, "args": act.get("args"), "error": "repeated call"})
+                if repeats >= 2:
+                    obs += " You have repeated calls twice: give the final answer next."
+                msgs.append({"role": "user", "content": f"Observation {obs}\n\nNext JSON action."})
+                continue
+            try:
+                r = T.run(st, name, act.get("args") or {})
+                done_calls[key] = n
+                obs, r = _observe(st, used, n, name, r)
+                trace.append({"step": step, "action": name, "args": act.get("args"), "value": str(r.value)[:200],
+                              "unit": r.unit, "evidence": r.evidence_lines()[:4]})
+                consecutive_errors = 0
+            except BudgetExceeded:
+                raise
+            except Exception as e:                         # any tool failure is an observation, never a crash
+                st.results.append(None)
+                failed_calls.add(key)
+                consecutive_errors += 1
+                if lock and name in SHEET_TOOLS:
+                    unlocked = True               # the chosen sheet could not answer: alternatives are now allowed
+                obs = f"[{n}] {name} → ERROR: {type(e).__name__}: {e}"[:1200]
+                if consecutive_errors >= 2:
+                    obs += ("\nHint: re-read the sheet directory and retrieved material; sheet_view shows a sheet's real "
+                            "row labels and headers.")
+                trace.append({"step": step, "action": name, "args": act.get("args"), "error": obs[:600]})
+            if verbose:
+                print(obs[:500], "\n")
+            msgs.append({"role": "user", "content": f"Observation {obs}\n\nNext JSON action."})
+    except BudgetExceeded as e:
+        trace.append({"error": f"budget: {e}"})
+    if final is None:
+        # last resort without the schema, if a call is still affordable
+        try:
+            msgs.append({"role": "user", "content": "Write only the final answer text (1–4 sentences), following the rules."})
+            final = llm.chat(msgs, budget, purpose="final_text", max_tokens=FINAL_TOKENS)
+        except Exception as e:
+            trace.append({"error": f"no final answer: {e}"})
+            final = ""
+    # numbers/dates in the answer must come from the tools, the pinned blocks or the question (one retry)
+    allowed = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block] +
+                         [m["content"] for m in msgs[2:] if m["role"] == "user"] + _cited_text(cites, ctx["hits"]))
+    vals = _result_numbers(st.results)
+    bad = _unsupported(final or "", allowed, vals)
+    if bad and budget.calls_left >= 1 and budget.tokens_left >= FINAL_TOKENS:
+        msgs.append({"role": "assistant", "content": json.dumps({"action": "final", "answer": final}, ensure_ascii=False)})
+        msgs.append({"role": "user", "content": (
+            f"Check: your answer contains numbers or dates that no tool returned: {bad[:8]}. Rewrite the final answer "
+            "using only values from the tool results above (or say the sources do not give it). Action: final.")})
+        try:
+            act = _parse(llm.chat(msgs, budget, purpose="final_check", schema=final_schema, max_tokens=FINAL_TOKENS)) or {}
+            alt = act.get("answer")
+            if alt:
+                bad2 = _unsupported(alt, allowed, vals)
+                trace.append({"action": "final_check", "unsupported": bad, "after": bad2})
+                if len(bad2) <= len(bad):
+                    final, bad = alt, bad2
+        except BudgetExceeded:
+            trace.append({"error": "budget: no call left for the answer check"})
+    if bad:                                    # still untraceable after the rewrite: answer from tool results only
+        trace.append({"action": "answer_from_tools", "dropped_numbers": bad, "model_answer": str(final)[:300]})
+        final = _from_results(used)
+        bad = _unsupported(final, allowed, vals)
+    if rec_ev:                                  # records pinned for identifiers named in the question: cite them
+        used.append(ToolResult(None, None, list(rec_ev)))
+    ev, seen = [], set()
+    for r in used:
+        for e in r.evidence:
+            line = re.sub(r"[\r\n]+", " ", e.line())
+            if line not in seen:
+                seen.add(line); ev.append(line)
+    for e in _cited_units(cites, ctx["hits"], guides_src):
+        line = re.sub(r"[\r\n]+", " ", e.line())
+        if line not in seen:
+            seen.add(line); ev.append(line)
+    return {"ID": q.ID, "answer": _clean_answer(final), "evidence": ev[:10], "seconds": round(time.time() - t0, 1),
+            "plan_sheets": plan, "unsupported_numbers": bad,
+            **budget.summary(), "steps": len(trace), "trace": trace, "calls_log": budget.log}
+
+
+# ------------------------------------------------------------------ answer check: numbers and dates must be traceable
+_MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",
+                                       "september", "october", "november", "december"], 1)}
+_DATE_PATS = [
+    (re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b"), lambda m: (int(m[1]), int(m[2]), int(m[3]))),
+    (re.compile(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b"), lambda m: (int(m[3]), int(m[2]), int(m[1]))),
+    (re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)? (" + "|".join(_MONTHS) + r"),? (\d{4})\b", re.I),
+     lambda m: (int(m[3]), _MONTHS[m[2].lower()], int(m[1]))),
+    (re.compile(r"\b(" + "|".join(_MONTHS) + r") (\d{1,2})(?:st|nd|rd|th)?,? (\d{4})\b", re.I),
+     lambda m: (int(m[3]), _MONTHS[m[1].lower()], int(m[2]))),
+]
+_NUM = re.compile(r"(?<![\w/.])-?\d[\d,]*(?:\.\d+)?(?![\w/])")
+
+
+def _dates(text: str) -> tuple[set, str]:
+    out, rest = set(), str(text)
+    for pat, f in _DATE_PATS:
+        for m in pat.finditer(rest):
+            try:
+                out.add(f(m))
+            except Exception:
+                pass
+        rest = pat.sub(" ", rest)
+    return out, rest
+
+
+def _nums(text: str) -> list[tuple[float, int]]:
+    out = []
+    for m in _NUM.finditer(text):
+        s = m.group(0).replace(",", "")
+        try:
+            out.append((float(s), len(s.split(".")[1]) if "." in s else 0))
+        except ValueError:
+            pass
+    return out
+
+
+def _result_numbers(results) -> list[float]:
+    vals = []
+    for r in results:
+        if r is None:
+            continue
+        for v in [r.value] + ([r.data.get("exact")] if isinstance(r.data, dict) else []):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                vals.append(float(v))
+    return vals
+
+
+def _cited_text(cites, hits) -> list[str]:
+    out = []
+    for c in cites or []:
+        m = hits[hits.locator.str.lower() == str(c).strip().lower()]
+        out += list(m.text)
+    return out
+
+
+def _unsupported(answer: str, allowed_text: str, values: list[float]) -> list[str]:
+    """Numbers / dates in the answer that appear in no tool result, pinned block or the question."""
+    ad, arest = _dates(answer)
+    okd, okrest = _dates(allowed_text)
+    bad = [f"{y:04d}-{mo:02d}-{d:02d}" for (y, mo, d) in sorted(ad - okd)]
+    pool = values + [x for x, _ in _nums(okrest)]
+    for x, dp in _nums(arest):
+        if dp == 0 and abs(x) <= 12:                    # small counts / ordinals ("2 decimals", "3 cities")
+            continue
+        tol = 0.5 * 10 ** (-dp) + 1e-9
+        if not any(abs(abs(x) - abs(y)) <= tol for y in pool):
+            bad.append(f"{x:g}")
+    return bad

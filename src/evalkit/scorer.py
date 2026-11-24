@@ -90,6 +90,36 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w%]+", " ", str(s).lower())).strip()
 
 
+GENERIC_NAME = {"pct", "percent", "share", "total", "days", "day", "gap", "area", "count", "value", "gwh", "kwh", "km",
+                "per", "journey", "journeys", "change", "diff", "rate", "number", "sum", "mean", "avg", "base", "year",
+                "rows", "records", "ha", "m", "pp", "left", "kept", "after", "before", "first", "second", "new", "old"}
+ENTITY_WINDOW = 70
+
+
+def _attached(el: dict, answer: str, value: float, tol: float) -> bool:
+    """When an element is named after an entity ('london_pct', 'helsinki_share') and the answer mentions that entity,
+    the matching number must stand next to it (within ENTITY_WINDOW characters), not beside another entity's name.
+    Elements without a distinctive name token, or answers that never mention the entity, are not checked here."""
+    toks = [t for t in re.split(r"[_\W]+", str(el.get("name", "")).lower()) if len(t) >= 4 and t not in GENERIC_NAME]
+    low = answer.lower().replace("−", "-")
+    toks = [t for t in toks if t in low]
+    if not toks:
+        return True
+    for m in re.finditer(r"(?<![\w.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])-?\d+(?:\.\d+)?", low):
+        try:
+            n = float(m.group(0).replace(",", ""))
+        except ValueError:
+            continue
+        if abs(abs(n) - abs(value)) > tol + 1e-12:
+            continue
+        a, b = m.start(), m.end()
+        if any(abs(lt.start() - a) <= ENTITY_WINDOW or abs(lt.end() - b) <= ENTITY_WINDOW
+               for t in toks for lt in re.finditer(re.escape(t), low)
+               if not re.search(r"(?:outside|excluding|except|other than|rest of|without)\s+(?:the\s+)?$", low[max(0, lt.start() - 14):lt.start()])):
+            return True
+    return False
+
+
 def correctness(el: dict, answer: str) -> float:
     k, v = el["kind"], el["value"]
     if not answer or not answer.strip():
@@ -101,6 +131,8 @@ def correctness(el: dict, answer: str) -> float:
         hit = any(abs(abs(n) - abs(float(v))) <= tol + 1e-12 for n in numbers_in(answer))
         if not hit:
             return 0.0
+        if not _attached(el, answer, float(v), tol):
+            return 0.0                                   # right magnitude, but stated for another entity
         return 1.0 if _has_unit(answer, el.get("unit")) else 0.5
     if k == "bool":
         st = _stance(answer)
