@@ -1029,7 +1029,11 @@ def map_find(st, source_id, label):
 def map_look(st, source_id, box, question, pad=200):
     from citytools import maps
     sid = _src(st, source_id)
-    p = maps.crop(sid, [float(x) for x in resolve(st, box)], pad=int(pad or 200))
+    flat = []
+    for x in resolve(st, box):                    # accept [x0,y0,x1,y1] and [[x0,y0],[x1,y1]]
+        flat += list(x) if isinstance(x, (list, tuple)) else [x]
+    box = flat
+    p = maps.crop(sid, [float(x) for x in box], pad=int(pad or 200))
     msg = [{"role": "user", "content": f"This is a crop of a historical fire-insurance map sheet. {question} "
                                           "Answer briefly and say what you see (text, numbers, colours, symbols)."}]
     out = st.llm.chat(msg, st.budget, purpose="vision", max_tokens=200, images=[p])

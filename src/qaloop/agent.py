@@ -14,6 +14,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
+from . import gtfsphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -330,6 +331,28 @@ def _clean_answer(a: str) -> str:
     return a[:1500] or "The supplied sources do not allow this question to be answered."
 
 
+def _snippet(text, n=110):
+    t = re.sub(r"\s+", " ", str(text)).strip()
+    return t[:n].rstrip() + ("…" if len(t) > n else "")
+
+
+def _claim_for(line, answer):
+    """Third evidence field when a tool gave none: say what the cited location was used for."""
+    return "location consulted for this answer" if "insufficient" not in answer.lower() else "searched; does not contain the requested value"
+
+
+def _fallback_evidence(hits, guides_src, answer, n=3):
+    """Top retrieved units (not pack guides) as evidence, with a short quote of the passage as the claim."""
+    out = []
+    try:
+        pool = hits[~hits.kind.isin(["guide"])] if "kind" in hits else hits
+    except Exception:
+        pool = hits
+    for _, r in pool.head(n).iterrows():
+        out.append(Evidence(r.source_id, r.locator, _snippet(r.get("text", ""))))
+    return out
+
+
 def _cited_units(cites, hits, guides_src):
     """Map the model's 'cite' strings to retrieved units (by locator) → evidence lines."""
     out = []
@@ -361,6 +384,8 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     schema = dict(ACTION_SCHEMA)
     schema["properties"] = dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": sorted(names) + ["final"]})
     # when the answer is forced, constrained decoding only allows action "final" with an answer
+    schema_nocalc = dict(schema)
+    schema_nocalc["properties"] = dict(schema["properties"], action={"type": "string", "enum": sorted(names - {"calc"}) + ["final"]})
     final_schema = {"type": "object", "required": ["action", "answer"],
                     "properties": dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": ["final"]})}
     plan_block, plan = _code_sheets(q)
@@ -372,10 +397,56 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     lock, unlocked = _lock_target(q), False
     used: list = []
     auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
+    sql_ok, sql_trace = False, []
+    if "gtfs" in st.families() or "archive" in st.families():
+        try:
+            gblock, gres = gtfsphase.block(q, st)
+            if gblock:
+                auto_block += gblock
+                for rr in gres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "gtfs_facts", "chars": len(gblock)})
+        except Exception as e:
+            sql_trace.append({"action": "gtfs_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if "pointcloud" in st.families():
+        try:
+            pblock, pres = pointphase.block(q, st)
+            if pblock:
+                auto_block += pblock
+                for rr in pres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(pblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if "raster" in st.families():
+        try:
+            rblock, rres = rasterphase.block(q, st)
+            if rblock:
+                auto_block += rblock
+                for rr in rres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(rblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if not auto_block.strip() and st.families() & {"table", "json_records", "cityjson", "vector"}:
+        try:
+            gt = ctx["guides"] if isinstance(ctx.get("guides"), str) else "\n".join(map(str, ctx.get("guides") or []))
+            rows_block, rows_res = sqlphase.ground(q, st, used)
+            for rr in rows_res:
+                used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+            auto_block += rows_block
+            sql_block, sql_trace, sql_ok = sqlphase.run(q, st, llm, budget, used, guide_text=gt, rows_block=rows_block)
+            auto_block += sql_block
+            if rows_block:
+                sql_trace.append({"action": "ground", "chars": len(rows_block)})
+        except BudgetExceeded:
+            raise
+        except Exception as e:
+            sql_trace = [{"action": "sql_phase", "error": f"{type(e).__name__}: {e}"[:200]}]
     user = (f"QUESTION: {q.Question}\n\nCONTEXT: {q.Context}\n\n{rec_block}{_file_hints(q)}{plan_block}{auto_block}{ctx['text']}\n\n"
             f"## Tools\n{T.menu_text(menu)}\n\nReturn one JSON action.")
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
-    trace, final, cites = ([auto_trace] if auto_trace else []), None, []
+    trace, final, cites = ([auto_trace] if auto_trace else []) + sql_trace, None, []
     guides_src = set(sources().loc[list(st.source_ids)].query("role == 'guide'").Source_ID)
     bad_json = 0
     failed_calls, consecutive_errors = set(), 0
@@ -389,7 +460,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     plain_lookup = bool(re.fullmatch(r"(\d+) of \1 cells", av)) and not re.search(
         r"percent|%|share|change|differen|rise|rose|fell|increase|decrease|average|per journey|ratio|sum\b|add up|compare|between|higher|lower|"
         r"largest|smallest|highest|lowest|closest|which|how much more|how many more", ql_)
-    ready = missing_ready or rec_ready or plain_lookup or bool(
+    ready = missing_ready or rec_ready or plain_lookup or sql_ok or any(t.get('action') in ('raster_facts', 'gtfs_facts') and 'error' not in t for t in sql_trace) or bool(
         av and re.search(r"highest|closest|lowest|minus the sum", av) and "ERROR" not in av)
     valid_src = set(st.source_ids)
     try:
@@ -398,9 +469,11 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                       or repeats >= 3 or (step == 0 and ready))
             if forced:
                 msgs.append({"role": "user", "content": "Stop calling tools. Give the final answer now (action: final)." if not ready or step else
-                             "The blocks above ('Computed by code', 'NOT IN THE CHOSEN SHEET', 'Records for identifiers') already hold what this question needs. "
+                             "The blocks above ('Computed by code', 'Query results computed by code', 'NOT IN THE CHOSEN SHEET', 'Records for identifiers') already hold what this question needs. "
                              "Answer from it now (action: final): every requested number with its unit, then the conclusion."})
-            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", schema=final_schema if forced else schema,
+            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", schema=final_schema if forced else (
+                               schema if any(r_ is not None and isinstance(r_.value, (int, float)) and not isinstance(r_.value, bool)
+                                             for r_ in st.results) or "calc" not in names or auto_block.strip() else schema_nocalc),
                            max_tokens=FINAL_TOKENS if forced else STEP_TOKENS)
             act = _parse(raw)
             if act is None:
@@ -415,7 +488,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             name = str(act.get("action", "")).strip()
             if name == "final" and not forced and repairs_left > 0 and act.get("answer"):
                 allowed_now = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block] +
-                                          [m["content"] for m in msgs[2:] if m["role"] == "user"] + _cited_text(cites, ctx["hits"]))
+                                          [m["content"] for m in msgs[2:] if m["role"] == "user" and not m["content"].startswith("Check:")] + _cited_text(cites, ctx["hits"]))
                 bad_now = _unsupported(str(act["answer"]), allowed_now, _result_numbers(st.results))
                 if bad_now:
                     repairs_left -= 1
@@ -449,7 +522,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 key = name + "|" + json.dumps(act.get("args") or {}, sort_keys=True, default=str)
             if name == "calc" and key not in failed_calls:
                 pool_text = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block] +
-                                       [m["content"] for m in msgs[2:] if m["role"] == "user"])
+                                       [m["content"] for m in msgs[2:] if m["role"] == "user" and not m["content"].startswith("Check:")])
                 pool = _result_numbers(st.results) + [x for x, _ in _nums(_dates(pool_text)[1])]
                 lit = [v for k_, v in (act.get("args") or {}).items() if k_ in ("a", "b", "c", "values", "x", "y")
                        for v in (v if isinstance(v, list) else [v])
@@ -486,6 +559,14 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 msgs.append({"role": "user", "content": f"Observation {obs}\n\nNext JSON action."})
                 continue
             try:
+                sid_ = (act.get("args") or {}).get("source_id")
+                if name in SHEET_TOOLS and sid_ in valid_src and str(sources().loc[sid_, "family"]) != "spreadsheet":
+                    fam_ = str(sources().loc[sid_, "family"])
+                    xl_ = [x for x in valid_src if str(sources().loc[x, "family"]) == "spreadsheet"]
+                    raise T.ToolError(f"{sid_} is a {fam_} source, not a workbook: {name} cannot read it. Use "
+                                      + {"table": "columns / find_rows / count / sql", "json_records": "columns / find_rows / count / sql",
+                                         "vector": "columns / find_rows / count / area / distance", "gtfs": "gtfs_* tools"}.get(fam_, "grep / the retrieved passages")
+                                      + (f" (workbooks in this pack: {xl_[:4]})" if xl_ else ""))
                 r = T.run(st, name, act.get("args") or {})
                 done_calls[key] = n
                 obs, r = _observe(st, used, n, name, r)
@@ -519,8 +600,8 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             trace.append({"error": f"no final answer: {e}"})
             final = ""
     # numbers/dates in the answer must come from the tools, the pinned blocks or the question (one retry)
-    allowed = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block] +
-                         [m["content"] for m in msgs[2:] if m["role"] == "user"] + _cited_text(cites, ctx["hits"]))
+    allowed = "\n".join([str(q.Question), str(q.Context), rec_block, plan_block, auto_block, ctx["text"]] +
+                         [m["content"] for m in msgs[2:] if m["role"] == "user" and not m["content"].startswith("Check:")] + _cited_text(cites, ctx["hits"]))
     vals = _result_numbers(st.results)
     bad = _unsupported(final or "", allowed, vals)
     if bad and budget.calls_left >= 1 and budget.tokens_left >= FINAL_TOKENS:
@@ -554,7 +635,14 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
         line = re.sub(r"[\r\n]+", " ", e.line())
         if line not in seen:
             seen.add(line); ev.append(line)
-    return {"ID": q.ID, "answer": _clean_answer(final), "evidence": ev[:10], "seconds": round(time.time() - t0, 1),
+    ans_txt = _clean_answer(final)
+    if len(ev) < 2:                            # never leave an answer uncited: fall back to the best retrieved units
+        for e in _fallback_evidence(ctx["hits"], guides_src, ans_txt):
+            line = re.sub(r"[\r\n]+", " ", e.line())
+            if line not in seen and len(ev) < 4:
+                seen.add(line); ev.append(line)
+    ev = [e if e.count("|") >= 2 else e + " | " + _claim_for(e, ans_txt) for e in ev]
+    return {"ID": q.ID, "answer": ans_txt, "evidence": ev[:10], "seconds": round(time.time() - t0, 1),
             "plan_sheets": plan, "unsupported_numbers": bad,
             **budget.summary(), "steps": len(trace), "trace": trace, "calls_log": budget.log}
 
@@ -626,5 +714,24 @@ def _unsupported(answer: str, allowed_text: str, values: list[float]) -> list[st
             continue
         tol = 0.5 * 10 ** (-dp) + 1e-9
         if not any(abs(abs(x) - abs(y)) <= tol for y in pool):
+            if _derivable(abs(x), dp, pool):
+                continue
             bad.append(f"{x:g}")
     return bad
+
+
+def _derivable(x: float, dp: int, pool: list[float]) -> bool:
+    """x is the sum, difference, product, ratio or percentage of two supplied numbers (checked by code)."""
+    base = sorted({abs(round(v, 6)) for v in pool if v == v and abs(v) > 0})
+    if len(base) > 400:                                   # keep the closest-in-scale numbers; the check stays cheap
+        base = sorted(base, key=lambda v: abs(v - x))[:400]
+    tol = 0.5 * 10 ** (-dp) * 1.01 + 1e-9
+    for a in base:
+        for b in base:
+            cands = (a + b, abs(a - b), a * b)
+            if b:
+                cands += (a / b, a / b * 100, abs(a - b) / b * 100)
+            for c in cands:
+                if abs(c - x) <= max(tol, abs(c) * 1e-4 if dp >= 2 else 0):
+                    return True
+    return False

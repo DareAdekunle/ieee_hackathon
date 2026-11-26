@@ -64,7 +64,7 @@ class Budget:
 
 class OllamaLLM:
     def __init__(self, model: str = "qwen3.5:2b", host: str = "http://localhost:11434", temperature: float = 0.0,
-                 seed: int = 7, num_ctx: int = 16384, timeout: int = 600):
+                 seed: int = 7, num_ctx: int = 16384, timeout: int = 120):
         self.model, self.host, self.timeout = model, host.rstrip("/"), timeout
         self.options = {"temperature": temperature, "seed": seed, "num_ctx": num_ctx}
 
