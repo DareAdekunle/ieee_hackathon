@@ -14,7 +14,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import gtfsphase, pointphase, rasterphase, sqlphase
+from . import gtfsphase, hebphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -408,7 +408,17 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "gtfs_facts", "chars": len(gblock)})
         except Exception as e:
             sql_trace.append({"action": "gtfs_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "pointcloud" in st.families():
+    if "hebrides" in str(st.pack_id):
+        try:
+            hblock, hres = hebphase.block(q, st)
+            if hblock:
+                auto_block += hblock
+                for rr in hres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(hblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if "pointcloud" in st.families() and "hebrides" not in str(st.pack_id):
         try:
             pblock, pres = pointphase.block(q, st)
             if pblock:
@@ -418,7 +428,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "raster_facts", "chars": len(pblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "raster" in st.families():
+    if "raster" in st.families() and "hebrides" not in str(st.pack_id):
         try:
             rblock, rres = rasterphase.block(q, st)
             if rblock:

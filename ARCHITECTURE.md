@@ -56,6 +56,7 @@ question + Context + pack_id
   │                                      radius counts, flag counts
   │    raster packs       rasterphase    class areas inside the boundary, shares with/without water, change,
   │                                      transitions, tile coverage and direction of the gap
+  │    Hebrides packs     hebphase       study-area raster/point facts, pair unions, audit budget
   │    point-cloud packs  pointphase     header, class/withheld/first-last counts, extents, Z in metres, density,
   │                                      teaching-grid counts
   │    table/JSON/vector  sqlphase       row grounding for names/IDs/dates + model-written read-only SQL on typed views
@@ -116,11 +117,12 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 | ESA WorldCover (28), Seattle LAZ (16) | raster/point facts | built; smoke 0.88 / 0.75 |
 | Tables, JSON, vector (~190) | grounding + model SQL | local 0.585; percentages and distinct counts weak |
 | Documents (~64) | passage retrieval + model | no dedicated step |
-| Hebrides DSM/DTM (~28), 3DBAG/CityGML (~22), Sanborn (15), IFC, NeTEx | tools exist, no automatic facts yet | next |
+| Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
+| 3DBAG/CityGML (~22), Sanborn (15), IFC, NeTEx | tools exist, no automatic facts yet | next |
 
 ## Roadmap
 
 1. Code-made share/distinct/max templates for table questions (replace model-written SQL for the common patterns).
-2. Hebrides study-area facts; 3DBAG/CityGML counts and roof areas; Sanborn pipeline (OCR → crop → colour → VLM).
+2. 3DBAG/CityGML counts and roof areas; Sanborn pipeline (OCR → crop → colour → VLM).
 3. Default answers for trap questions ("can we treat X as Y"): state the limitation and cite the guide's wording.
 4. Grow `eval_testsrc` to the raster, GTFS, 3DBAG and document families with independent oracles.
