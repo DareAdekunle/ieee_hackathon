@@ -204,7 +204,55 @@ def _repair(q: str) -> str:
             return f"{m.group(1)} IS {'NOT ' if m.group(2) in ('!=', '<>') else ''}NULL"
         return m.group(0)
     q = re.sub(r"(\"[^\"]+\"|\b\w+)\s*(!=|<>|=)\s*''(?!')", _blank, q)
+    # a share written as COUNT(*) FILTER (WHERE c) / COUNT(*) with the same c repeated in the outer WHERE is always 100 %
+    for m in re.finditer(r"(?is)FILTER\s*\(\s*WHERE\s+(.+?)\)\s*", q):
+        cond = m.group(1).strip().rstrip(";")
+        norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()
+        w = re.search(r"(?is)\bWHERE\s+(.+?)\s*(?:;|$)", q[m.end():])
+        if w and norm(w.group(1)) == norm(cond) and not re.search(r"(?i)\b(group by|order by|limit)\b", w.group(1)):
+            q = q[:m.end() + w.start()].rstrip() + (";" if q.rstrip().endswith(";") else "")
+            break
     return q
+
+
+def _drop_invented_filters(query: str, text: str) -> str:
+    """Remove top-level WHERE conjuncts `col = 'lit'` / `col IN (...)` whose literal appears nowhere in the question or
+    Context (a small model invents year/region/rating filters that silently change max, count and share answers)."""
+    m = re.search(r"(?is)\bWHERE\s+(.+?)(\s+(?:GROUP BY|ORDER BY|LIMIT|HAVING)\b.*|\s*;?\s*)$", query)
+    if not m or re.search(r"(?i)\b(select|or)\b|[()]\s*[^()]*\bor\b", m.group(1)):
+        return query
+    low = text.lower()
+    keep, dropped = [], False
+    for c in re.split(r"(?i)\s+AND\s+", m.group(1)):
+        lits = re.findall(r"'([^']*)'", c)
+        if lits and re.match(r"(?is)^\s*(\"[^\"]+\"|\w+)\s*(=|!=|<>|IN\b)", c) and not any(l.lower() in low for l in lits):
+            dropped = True
+            continue
+        keep.append(c)
+    if not dropped:
+        return query
+    head = query[:m.start()].rstrip()
+    return head + (" WHERE " + " AND ".join(keep) if keep else "") + (m.group(2) if m.group(2).strip() not in ("", ";") else "")
+
+
+def _rewire(stmt: str, err: str, views: dict) -> str | None:
+    """'Referenced column X not found' → point the query at the one view that has X (the model often picks the wrong file)."""
+    m = re.search(r'column "([^"]+)" not found', str(err))
+    if not m:
+        return None
+    col = m.group(1)
+    hits = []
+    for v in views:
+        try:
+            cols = pcon().execute(f"DESCRIBE {v}").df()["column_name"].tolist()
+        except Exception:
+            continue
+        if col in cols:
+            hits.append(v)
+    cur = set(re.findall(r"\b((?:tbl|vec)_[A-Za-z0-9_]+)", stmt))
+    if len(hits) == 1 and hits[0] not in cur and len(cur) == 1:
+        return re.sub(rf"\b{re.escape(next(iter(cur)))}\b", hits[0], stmt)
+    return None
 
 
 def _check(query: str, views: dict):
@@ -288,7 +336,15 @@ def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4
             for stmt in stmts:
                 stmt, uv = _check(stmt, views)
                 used_views |= uv
-                frames.append(pcon().execute(_repair(stmt)).df())
+                stmt = _drop_invented_filters(_repair(stmt), f"{q.Question} {q.Context}")
+                try:
+                    frames.append(pcon().execute(stmt).df())
+                except Exception as e1:
+                    alt = _rewire(stmt, str(e1), views)
+                    if not alt:
+                        raise
+                    frames.append(pcon().execute(alt).df())
+                    used_views |= set(re.findall(r"\b((?:tbl|vec)_[A-Za-z0-9_]+)", alt))
             query = "; ".join(stmts)
             df = frames[0] if len(frames) == 1 else pd.concat(
                 [f.add_prefix(f"q{i}_") if len(f.columns) > 1 else f for i, f in enumerate(frames, 1)], axis=1)
