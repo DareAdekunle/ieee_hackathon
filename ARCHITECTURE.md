@@ -56,6 +56,7 @@ question + Context + pack_id
   │                                      radius counts, flag counts
   │    raster packs       rasterphase    class areas inside the boundary, shares with/without water, change,
   │                                      transitions, tile coverage and direction of the gap
+  │    Helsinki graph     graphphase     label/link counts, focus building, named relations, key facts first
   │    Hebrides packs     hebphase       study-area raster/point facts, pair unions, audit budget
   │    point-cloud packs  pointphase     header, class/withheld/first-last counts, extents, Z in metres, density,
   │                                      teaching-grid counts
@@ -118,11 +119,12 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 | Tables, JSON, vector (~190) | grounding + model SQL | local 0.585; percentages and distinct counts weak |
 | Documents (~64) | passage retrieval + model | no dedicated step |
 | Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
-| 3DBAG/CityGML (~22), Sanborn (15), IFC, NeTEx | tools exist, no automatic facts yet | next |
+| Helsinki CityGML/OSM graph (24) | graphphase facts: exact-label counts, ID normalisation, enrichment links, heights, Dataset bbox check, 'Lautatarhankatu 10' building, named relations, parking and roof candidates | built (v13); ~19 of 24 answers match the facts on a hand read, no reference set |
+| 3DBAG + Seremban (22), Sanborn (15), IFC, NeTEx | tools exist, no automatic facts yet | next |
 
 ## Roadmap
 
 1. Code-made share/distinct/max templates for table questions (replace model-written SQL for the common patterns).
-2. 3DBAG/CityGML counts and roof areas; Sanborn pipeline (OCR → crop → colour → VLM).
+2. 3DBAG counts and roof areas; Sanborn pipeline (OCR → crop → colour → VLM).
 3. Default answers for trap questions ("can we treat X as Y"): state the limitation and cite the guide's wording.
 4. Grow `eval_testsrc` to the raster, GTFS, 3DBAG and document families with independent oracles.

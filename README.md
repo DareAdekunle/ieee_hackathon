@@ -102,9 +102,9 @@ tolerance and with the right unit, yes/no stance, text match, evidence = source 
 - Free-form SQL from a 2B model fails often on joins and casts; weakest local templates are percentages (0.21) and
   distinct-value counts (0.42).
 - Document questions (papers, reports) rely on passage retrieval plus the model; no code-made step exists yet.
-- Not yet built: 3DBAG/CityGML counts, Sanborn map reading. Trap questions mix a computed number with a caveat, so no generic default exists; they depend on correct facts.
+- Not yet built: 3DBAG counts and roof areas, Sanborn map reading. Trap questions mix a computed number with a caveat, so no generic default exists; they depend on correct facts.
 - Run-to-run noise: identical runs flip about 20% of table answers, so differences of ±0.04 on `eval_testsrc` are noise.
-- Fixed deterministic facts exist for the GTFS (Victoria), ESA raster, Seattle LAZ and Outer Hebrides packs. GTFS is in v5 but has no reference set, so its effect is unmeasured; the holiday-name date fix (Boxing Day …) was added after those answers were generated and still needs a re-run.
+- Fixed deterministic facts exist for the GTFS (Victoria), ESA raster, Seattle LAZ, Outer Hebrides and Helsinki graph packs. GTFS is in v5 but has no reference set, so its effect is unmeasured; the holiday-name date fix (Boxing Day …) was added after those answers were generated and still needs a re-run.
 
 ## Licence
 
