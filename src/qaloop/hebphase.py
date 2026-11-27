@@ -160,6 +160,7 @@ def block(q, st) -> tuple[str, list]:
         for n in show:
             s = S[n]
             c2 = s["classes"].get("2", 0)
+            hdr_i = len(DET)
             DET.append(f"### {n} (feature id {s['id']})")
             DET.append(f"- polygon (geometric) area: {s['poly_area']:.2f} m²")
             DET.append(f"- selected raster support: {_n(s['pixels'])} pixels = {s['support_area']:.2f} m² (support minus polygon area = {s['support_area'] - s['poly_area']:+.2f} m²; a different measurement, not a projection error)")
@@ -170,7 +171,11 @@ def block(q, st) -> tuple[str, list]:
             if s.get("hole_area"):
                 DET.append(f"- excluded hole: geometric area {s['hole_area']:.2f} m²; centre-selected pixels inside the hole {_n(s['hole_pixels'])} = {s['hole_support_area']:.2f} m²; "
                          f"raw >=6 m area inside the hole {s['hole_ge6_area']:.2f} m² (= how much filling the hole would add to / overstate the >=6 m result)")
-            DET.append(f"- POINT records inside: {_n(s['points'])}; code 2: {_n(c2)} = {100 * c2 / max(s['points'], 1):.2f} %; code 9: {_n(s['classes'].get('9', 0))}; code-2 point Z p95 (metres above the datum, a different quantity from the DSM-DTM height): {s['z2_p95']} m")
+            pt_line = f"- POINT records inside: {_n(s['points'])}; code 2: {_n(c2)} = {100 * c2 / max(s['points'], 1):.2f} %; code 9: {_n(s['classes'].get('9', 0))}; code-2 point Z p95 (metres above the datum, a different quantity from the DSM-DTM height): {s['z2_p95']:.4f} m"
+            if re.search(r"point|code|record|lidar|laz", ql) and not re.search(r"pixel|raster|height diff", ql):
+                DET.insert(hdr_i + 1, pt_line)
+            else:
+                DET.append(pt_line)
         if re.search(r"which of the six|highest share|rank", ql):
             rk = sorted(S.items(), key=lambda kv: -kv[1]["ge6_pixels"] / max(kv[1]["pixels"], 1))
             L.append("- ranking by raw >=6 m share: " + "; ".join(f"{n} {100 * s['ge6_pixels'] / s['pixels']:.2f} % ({s['ge6_area']:.2f} m²)" for n, s in rk))
@@ -193,9 +198,11 @@ def block(q, st) -> tuple[str, list]:
             if ok:
                 best = max(ok, key=lambda r: r[1])
                 L.append(f"- audit (budget {budget:.0f}): best affordable pair = {best[2]} + {best[3]}; TOTAL pair cost {best[0]:.2f} units; distinct >=6 m area covered {best[1]:.2f} m².")
+            m_b = re.search(r"([\d][\d,]{3,})[- ]unit", ql + " " + str(q.Context).lower())
+            bud = float(m_b.group(1).replace(",", "")) if m_b else budget
             for r in rows:
-                if {r[2], r[3]} == {"North quay study", "Eastern blocks study"}:
-                    L.append(f"- North quay + Eastern blocks together: TOTAL pair cost {r[0]:.2f} units ({r[0] - budget:+.2f} vs the 23000 budget; each study alone: {d['costs'][r[2]]:.2f} and {d['costs'][r[3]]:.2f}), union >=6 m area {r[1]:.2f} m².")
+                if len(named) >= 2 and r[2] in named and r[3] in named:
+                    L.append(f"- {r[2]} + {r[3]} together: TOTAL pair cost {r[0]:.2f} units ({r[0] - bud:+.2f} vs the {bud:.0f} budget; {'WITHIN' if r[0] <= bud else 'OVER'} budget; each study alone: {d['costs'][r[2]]:.2f} and {d['costs'][r[3]]:.2f}), union >=6 m area {r[1]:.2f} m².")
         if not named:
             DET = [f"- {n}: polygon {x['poly_area']:.2f} m²; support {x['support_area']:.2f} m²; raw >=6 m {x['ge6_area']:.2f} m² ({100 * x['ge6_pixels'] / max(x['pixels'], 1):.2f} % of support); "
                    f"admissible p95 {x['adm_p95']:.4f} m; point records {_n(x['points'])} (code 9: {_n(x['classes'].get('9', 0))})" for n, x in S.items()]

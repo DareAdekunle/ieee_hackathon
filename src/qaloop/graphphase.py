@@ -98,6 +98,11 @@ def block(q, st) -> tuple[str, list]:
              f"'__<file>__N' duplicate suffix ({sum('__' in nodes[n][2].get('id', '') for n in B)} records carry that suffix); "
              f"OsmRoad {len(roads)} records (osm_type: {by_type}); OsmVegetation {len(veg)} records (map objects such as parks/woods, not individual trees); "
              f"OsmBuilding {sum(lab(n, 'OsmBuilding') for n in nodes)}; OsmFeature {sum(lab(n, 'OsmFeature') for n in nodes)}.")
+    alllab = {}
+    for n in nodes:
+        for l_ in nodes[n][1]:
+            alllab[l_] = alllab.get(l_, 0) + 1
+    L.insert(0, "- ALL LABEL COUNTS (exact label membership; a node can carry several labels): " + "; ".join(f"{k} {v}" for k, v in sorted(alllab.items(), key=lambda kv: -kv[1])) + ".")
     lamps = sum(1 for n in roads if nodes[n][2].get("osm_type") == "node" and
                 ("street_lamp" in str(nodes[n][2].get("osm_highway", "")) or "street_lamp" in str(nodes[n][2].get("other_tags", ""))))
     L.append(f"- OsmRoad node records tagged street_lamp (osm_highway or other_tags): {lamps}.")
@@ -218,9 +223,18 @@ def block(q, st) -> tuple[str, list]:
         KEY.append(f"OsmRoad records by osm_type: node {by_type.get('node', 0)}, way {by_type.get('way', 0)}, relation {by_type.get('relation', 0)} (total {len(roads)}); these are not separate-road counts.")
     if re.search(r"separate roads|number of .*roads", ql):
         KEY.append(f"OsmRoad = {len(roads)} records, of which {by_type.get('node', 0)} are single-point node records (e.g. {lamps} street_lamp points) and {by_type.get('relation', 0)} are relations grouping several ways, so records are not separate roads.")
-    if re.search(r"enrichment|link", ql):
+    for l_, c_ in sorted(alllab.items(), key=lambda kv: -len(kv[0])):
+        if l_ not in ("Entity", "OsmFeature") and re.search(r"\b" + l_.lower() + r"s?\b", ql):
+            KEY.append(f"Exact label {l_}: {c_} records.")
+    if re.search(r"\b(ways?|relations?|nodes?)\b", ql) and re.search(r"osmroad|road", ql):
+        KEY.append(f"OsmRoad records by osm_type: node {by_type.get('node', 0)}, way {by_type.get('way', 0)}, relation {by_type.get('relation', 0)} (total {len(roads)}).")
+    if re.search(r"street_lamp|street lamp|lamp", ql):
+        KEY.append(f"OsmRoad records with osm_highway = street_lamp: {lamps}.")
+    if re.search(r"same osm|shared|exclusive|osm object", ql) and foc and re.search(r"lautatarhankatu|our building|office", ql):
+        pass
+    elif re.search(r"enrichment|link", ql):
         KEY.append(f"ENRICHED_BY join: {len(enr)} links (rows); distinct CityGML Building records in it = {len(sb)} ({100 * len(sb) / nb:.2f} % of {nb}); distinct OSM objects in it = {len(tb)}; all {nb} Building records are NOT linked.")
-    if foc and re.search(r"exclusive|shared|osm object", ql) and targets:
+    if foc and re.search(r"exclusive|shared|osm object|same osm", ql) and targets:
         t = targets[0]
         KEY.append(f"The OSM object linked to Lautatarhankatu 10 ({nodes[t][0]}) is SHARED: {len(tb.get(t, []))} CityGML Building records point to it (osm_shared={nodes[foc][2].get('osm_shared')}, osm_match_type={nodes[foc][2].get('osm_match_type')}).")
     if foc and re.search(r"completed|completion|2016", ql):
