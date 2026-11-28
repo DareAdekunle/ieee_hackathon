@@ -121,11 +121,12 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 | Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
 | Helsinki CityGML/OSM graph (24) | graphphase facts: exact-label counts, ID normalisation, enrichment links, heights, Dataset bbox check, 'Lautatarhankatu 10' building, named relations, parking and roof candidates | built (v13); ~19 of 24 answers match the facts on a hand read, no reference set |
 | 3DBAG + Seremban (22) | bagphase (counts, PV screen, roof area, closed-solid volumes) + seremphase (2-leg connection scan, departures, inventory/trap lines) | built (v14); hand-read 20 of 22 |
-| Sanborn (15), IFC, NeTEx | tools exist, no automatic facts yet | next |
+| Sanborn (15) | sanbphase: OCR-located crops read by the vision model / re-OCR, parsed scale, hose, index rows, notes; key-convention rules | built (v15); ~9 of 15 right on a hand read; fill colour, storeys and block membership weak |
+| IFC, NeTEx | tools exist, no automatic facts yet | next |
 
 ## Roadmap
 
 1. Code-made share/distinct/max templates for table questions (replace model-written SQL for the common patterns).
-2. Sanborn pipeline (OCR → crop → colour → VLM).
+2. Document questions (~64): quoted-term probes and page citing; then Sanborn colour/storey reading.
 3. Default answers for trap questions ("can we treat X as Y"): state the limitation and cite the guide's wording.
 4. Grow `eval_testsrc` to the raster, GTFS, 3DBAG and document families with independent oracles.

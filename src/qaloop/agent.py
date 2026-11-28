@@ -14,7 +14,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
+from . import bagphase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -438,6 +438,18 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 for rr in bres:
                     used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
                 sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if "sanborn" in str(st.pack_id):
+        try:
+            sblock, sres = sanbphase.block(q, st)
+            if sblock:
+                auto_block += sblock
+                for rr in sres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(sblock)})
+        except BudgetExceeded:
+            raise
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if "pointcloud" in st.families() and "hebrides" not in str(st.pack_id):

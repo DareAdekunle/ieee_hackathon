@@ -187,6 +187,8 @@ def block(q, st) -> tuple[str, list]:
         e2 = [(k[1], r_[3]) for k, tr in trips.items() if tr["route"] == r2.upper() for r_ in tr["rows"][:-1] if abs(r_[2] - d2) < 1e-6 and r_[0] in ("TERMINAL1",)]
         KEY.append(f"Both buses exist in the timetable: {r1.upper()} trip {e1[0][0] if e1 else '?'} arrives at {e1[0][1] if e1 else 'Terminal One'} at {_hm(a1)}; {r2.upper()} trip {e2[0][0] if e2 else '?'} departs {e2[0][1] if e2 else 'Terminal One'} at {_hm(d2)}.")
         KEY.append(f"Connection check: {r1.upper()} arrives {_hm(a1)}, {r2.upper()} departs {_hm(d2)}: gap {d2 - a1:.0f} min; required at least {gap:.0f} min -> {'YES, allowed' if d2 - a1 >= gap else 'NO, NOT allowed: the transfer gap is shorter than the required minimum'}.")
+        KEY.append(f"WRITE THE ANSWER AS: '{'Yes' if d2 - a1 >= gap else 'No'}. {r1.upper()} arrives at {_hm(a1)} and {r2.upper()} departs at {_hm(d2)}, a {d2 - a1:.0f}-minute transfer "
+                   f"{'which meets' if d2 - a1 >= gap else 'which is shorter than'} the required {gap:.0f} minutes.' Both services do exist in the timetable.")
     # direct departures between two groups
     def direct(o, d, lo=0, hi=99 * 60, route=None):
         out = []
