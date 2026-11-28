@@ -39,6 +39,7 @@ Local numbers are for orientation only: Train (9 questions) 0.81–0.84, `eval_c
 ```
 AGENTS.md          working brief for coding agents: rules, status log, decisions (read first)
 ARCHITECTURE.md    how the system works
+LINEAGE.md         day-by-day history: scores, fixes, lessons
 notebooks/         01 data pipeline · 02 tools · 02b eval set · 03 retrieval · 04 QA loop
 src/citytools/     deterministic tools (cells, tables, spatial, raster, pointcloud, gtfs, bim, maps, retrieval)
 src/qaloop/        LLM client + budget, agent loop, fact phases, runner, submission writer/validator
