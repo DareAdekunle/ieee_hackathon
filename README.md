@@ -18,6 +18,7 @@ Competition: <https://zindi.world/competitions/GenAI-for-Good-Challenge> (IEEE H
 | 2026-11-25 | v3 | 0.1715 | Answer check accepts retrieved context and derivable numbers (fallbacks 106 → 17) |
 | 2026-11-25 | v5 | 0.2542 | Code-made facts for ESA WorldCover rasters and the Seattle LAZ tile; table/GTFS phases |
 | 2026-11-26 | v10 | 0.2717 | + Outer Hebrides facts (24 Qs), share-query SQL repair, Victoria re-run (+0.017) |
+| 2026-11-28 | v15 | 0.4730 | + Helsinki graph, generalised Hebrides/Helsinki key facts, 3DBAG + Seremban, Sanborn (v11–v14 were never submitted; +0.201 over v10) |
 
 Local numbers are for orientation only: Train (9 questions) 0.81–0.84, `eval_core` pilot 0.63, Test-source table set
 0.585. Local scores overstate the leaderboard because Test packs contain formats the Train families lack. The leaderboard

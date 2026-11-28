@@ -1,6 +1,6 @@
 # Architecture
 
-Status as of 2026-11-26. Public score 0.2542 (v5). Rules and decision history live in [AGENTS.md](AGENTS.md).
+Status as of 2026-11-28. Public score 0.4730 (v15). Rules and decision history live in [AGENTS.md](AGENTS.md).
 
 ## Principle
 
