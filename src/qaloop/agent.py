@@ -14,7 +14,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
+from . import bagphase, docphase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -438,6 +438,22 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 for rr in bres:
                     used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
                 sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if docphase.applies(st.pack_id):
+        try:
+            dblock, dres = docphase.block(q, st, llm, budget)
+            if dblock:
+                auto_block += dblock
+                for rr in dres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(dblock), "doc": True})
+                # the generic retrieved units may come from another paper: keep guides + source list only
+                ctx = dict(ctx)
+                ctx["text"] = ("## Pack guides (organiser conventions — follow them)\n" + ctx["guides"] +
+                               "\n\n## Sources in this pack\n" + ctx["sources"])
+        except BudgetExceeded:
+            raise
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if "sanborn" in str(st.pack_id):

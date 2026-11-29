@@ -60,6 +60,7 @@ question + Context + pack_id
   │    Hebrides packs     hebphase       study-area raster/point facts, pair unions, audit budget
   │    point-cloud packs  pointphase     header, class/withheld/first-last counts, extents, Z in metres, density,
   │                                      teaching-grid counts
+  │    document packs     docphase       paper choice, best PDF pages + sentences, arithmetic on question numbers
   │    table/JSON/vector  sqlphase       row grounding for names/IDs/dates + model-written read-only SQL on typed views
   │
   ├─ step loop (≤ 9 tool steps, schema-constrained JSON actions)
@@ -117,7 +118,7 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 | GTFS (32) | gtfsphase facts | in v5 (26 of 32 answers got a facts block); no reference set, so no isolated score; the holiday-date fix needs a re-run |
 | ESA WorldCover (28), Seattle LAZ (16) | raster/point facts | built; smoke 0.88 / 0.75 |
 | Tables, JSON, vector (~190) | grounding + model SQL | local 0.585; percentages and distinct counts weak |
-| Documents (~64) | passage retrieval + model | no dedicated step |
+| Documents (64) | docphase: paper choice, PDF pages in full + best sentences with page numbers, code arithmetic on numbers the question prints | built (v16); hand-read mixed, no reference set |
 | Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
 | Helsinki CityGML/OSM graph (24) | graphphase facts: exact-label counts, ID normalisation, enrichment links, heights, Dataset bbox check, 'Lautatarhankatu 10' building, named relations, parking and roof candidates | built (v13); ~19 of 24 answers match the facts on a hand read, no reference set |
 | 3DBAG + Seremban (22) | bagphase (counts, PV screen, roof area, closed-solid volumes) + seremphase (2-leg connection scan, departures, inventory/trap lines) | built (v14); hand-read 20 of 22 |
@@ -127,6 +128,6 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 ## Roadmap
 
 1. Code-made share/distinct/max templates for table questions (replace model-written SQL for the common patterns).
-2. Document questions (~64): quoted-term probes and page citing; then Sanborn colour/storey reading.
+2. Document questions: table readers (rows of a PDF table as records) and better operand picking; then Sanborn colour/storey reading.
 3. Default answers for trap questions ("can we treat X as Y"): state the limitation and cite the guide's wording.
 4. Grow `eval_testsrc` to the raster, GTFS, 3DBAG and document families with independent oracles.
