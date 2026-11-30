@@ -158,10 +158,10 @@ estimate for v14/v15 (0.29–0.31) was far below the real 0.4730.
 - Code is Apache-2.0; seeds, model digest and versions are written to each run's `config.json`.
 
 ## 6. Not yet done
-- Document questions (about 64): passage retrieval plus the model only.
-- Table, JSON and vector questions (about 190): model-written SQL; weakest local templates are shares (0.21 at
+- Document questions (about 64): passage retrieval plus the model only (the code-made step scored lower, v16; off).
+- Table, JSON and vector questions (about 190): model-written SQL (table facts scored lower, v17; off); vector layers have no facts yet; weakest local templates are shares (0.21 at
   baseline) and distinct counts.
-- Victoria GTFS (32): built but unmeasured; the holiday-date fix needs a re-run.
+- Victoria GTFS (32): built, unmeasured; holiday-date re-run changed little (v15 answers kept).
 - Sanborn: fill colour, storeys, roof marks and block membership still depend on the vision model and a faded scan.
 - IFC and NeTEx: tools exist, no automatic facts.
 - Dataset proposal to the organisers (deadline 30 Nov): no record in the repository that one was sent.
@@ -176,3 +176,22 @@ precision. Cause (my reading): two full pages plus long rules made the 2B model 
 short snippets. My own hand read had called the new answers "mixed". Action: `docphase` is off by default
 (`QALOOP_DOCPHASE=1` enables it); v15 remains the best submission. Lesson: with this model less text is better, and a change
 with no oracle should not replace a working context.
+
+
+## Addendum — 2026-11-30: follow-ups, and v17 (tables) scored lower too
+
+- **Victoria GTFS re-run** with the holiday-date fix: 5 of 32 answers changed, 4 by wording only, 1 worse (zero-traversal-time
+  count 778 → 0). v15 answers kept.
+- **Documents, arithmetic only:** `docphase.question_calcs` adds a short "Computed by code" block for numbers the question
+  prints (4 of 64 questions); the old short snippet context is kept. Not re-run for any submission.
+- **Table facts** (`tablephase`): exact counts, shares and statistics for the columns and values the question names.
+  `eval_testsrc` 0.627 → 0.768 (max_count 0.52 → 0.98, mean 0.65 → 0.90, share 0.49 → 0.67). v17 = v15 + 125 re-run
+  table/JSON answers. **Public score 0.4556, against 0.4730 for v15 (−0.017).**
+- **Reading:** two submissions in a row (v16, v17) lost on the real judge after gaining locally. `eval_testsrc` names files
+  and columns literally and uses a pandas oracle; real questions are wordier and more trap-like. Hand reads and local sets
+  did not predict either loss. `tablephase` is now opt-in (`QALOOP_TABLEPHASE=1`); the default build reproduces v15.
+- **Lesson:** the large gains (v5, v10, v15) came from packs with no dedicated step (rasters, point clouds, Hebrides,
+  Helsinki, 3DBAG, Seremban, Sanborn). Changing answers that already worked did not pay. Next candidate: vector-layer facts
+  for the vector packs, submitted as v15 plus those packs only, after diffing which answers change.
+
+Leaderboard: v1 0.1487 → v3 0.1715 → v5 0.2542 → v10 0.2717 → **v15 0.4730 (best)** → v16 0.4599 → v17 0.4556.

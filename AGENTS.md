@@ -2,7 +2,7 @@
 
 > Working brief for any coding agent in this repo. Read it fully before starting a task.
 > **Keep it current:** when you finish a task, update **§8 Status** and, if you made a design decision, **§9 Decisions**.
-> Last updated: 2026-11-30 (leaderboard: v1 0.1487 → v3 0.1715 → v5 0.2542 → v10 0.2717 → v15 0.4730; v16 documents 0.4599 reverted; v17 table facts 0.4556 worse, now opt-in (QALOOP_TABLEPHASE=1); v15 remains best; next: submit v17, then vector-layer facts and documents with the old short context)
+> Last updated: 2026-11-30 (leaderboard: v1 0.1487 → v3 0.1715 → v5 0.2542 → v10 0.2717 → v15 0.4730; v16 documents 0.4599 reverted; v17 table facts 0.4556 worse, now opt-in (QALOOP_TABLEPHASE=1); v15 remains best; next: vector-layer facts as v15 + those packs only, after diffing changed answers; local sets do not predict the leaderboard)
 
 ---
 
