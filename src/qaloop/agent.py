@@ -10,6 +10,7 @@ Every model call is charged to the per-question Budget (≤ 15 calls, ≤ 12,000
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 
@@ -440,7 +441,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if docphase.applies(st.pack_id):
+    if os.environ.get("QALOOP_DOCPHASE") == "1" and docphase.applies(st.pack_id):   # off by default: v16 scored below v15
         try:
             dblock, dres = docphase.block(q, st, llm, budget)
             if dblock:

@@ -118,7 +118,7 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 | GTFS (32) | gtfsphase facts | in v5 (26 of 32 answers got a facts block); no reference set, so no isolated score; the holiday-date fix needs a re-run |
 | ESA WorldCover (28), Seattle LAZ (16) | raster/point facts | built; smoke 0.88 / 0.75 |
 | Tables, JSON, vector (~190) | grounding + model SQL | local 0.585; percentages and distinct counts weak |
-| Documents (64) | docphase: paper choice, PDF pages in full + best sentences with page numbers, code arithmetic on numbers the question prints | built (v16); hand-read mixed, no reference set |
+| Documents (64) | docphase: paper choice, PDF pages in full + best sentences with page numbers, code arithmetic on numbers the question prints | built (v16) but OFF: scored 0.4599 vs 0.4730 without it; enable with QALOOP_DOCPHASE=1 |
 | Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
 | Helsinki CityGML/OSM graph (24) | graphphase facts: exact-label counts, ID normalisation, enrichment links, heights, Dataset bbox check, 'Lautatarhankatu 10' building, named relations, parking and roof candidates | built (v13); ~19 of 24 answers match the facts on a hand read, no reference set |
 | 3DBAG + Seremban (22) | bagphase (counts, PV screen, roof area, closed-solid volumes) + seremphase (2-leg connection scan, departures, inventory/trap lines) | built (v14); hand-read 20 of 22 |

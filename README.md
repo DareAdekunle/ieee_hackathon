@@ -19,6 +19,7 @@ Competition: <https://zindi.world/competitions/GenAI-for-Good-Challenge> (IEEE H
 | 2026-11-25 | v5 | 0.2542 | Code-made facts for ESA WorldCover rasters and the Seattle LAZ tile; table/GTFS phases |
 | 2026-11-26 | v10 | 0.2717 | + Outer Hebrides facts (24 Qs), share-query SQL repair, Victoria re-run (+0.017) |
 | 2026-11-28 | v15 | 0.4730 | + Helsinki graph, generalised Hebrides/Helsinki key facts, 3DBAG + Seremban, Sanborn (v11–v14 were never submitted; +0.201 over v10) |
+| 2026-11-29 | v16 | 0.4599 | v15 + document phase (full pages, code arithmetic): **worse** (−0.013), reverted; v15 remains the best |
 
 Local numbers are for orientation only: Train (9 questions) 0.81–0.84, `eval_core` pilot 0.63, Test-source table set
 0.585. Local scores overstate the leaderboard because Test packs contain formats the Train families lack. The leaderboard
@@ -103,7 +104,7 @@ tolerance and with the right unit, yes/no stance, text match, evidence = source 
 
 - Free-form SQL from a 2B model fails often on joins and casts; weakest local templates are percentages (0.21) and
   distinct-value counts (0.42).
-- Document questions (v16): code chooses the paper and pages and does the arithmetic on numbers the question prints; reading tables and picking operands from the text still depends on the 2B model (hand read: mixed, no reference set).
+- Document questions use passage retrieval plus the model. A code-made document step (`docphase`, full pages + code arithmetic) scored lower (v16 0.4599 vs v15 0.4730) and is off by default.
 - Sanborn map reading (v15) is partial: legend, notes, index and scale are read reliably; fill colour, storeys, roof marks and block membership depend on the vision model and a faded scan. Trap questions mix a computed number with a caveat, so no generic default exists; they depend on correct facts.
 - Run-to-run noise: identical runs flip about 20% of table answers, so differences of ±0.04 on `eval_testsrc` are noise.
 - Fixed deterministic facts exist for the GTFS (Victoria), ESA raster, Seattle LAZ, Outer Hebrides and Helsinki graph packs. GTFS is in v5 but has no reference set, so its effect is unmeasured; the holiday-name date fix (Boxing Day …) was added after those answers were generated and still needs a re-run.

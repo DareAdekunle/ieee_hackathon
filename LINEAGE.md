@@ -165,3 +165,14 @@ estimate for v14/v15 (0.29–0.31) was far below the real 0.4730.
 - Sanborn: fill colour, storeys, roof marks and block membership still depend on the vision model and a faded scan.
 - IFC and NeTEx: tools exist, no automatic facts.
 - Dataset proposal to the organisers (deadline 30 Nov): no record in the repository that one was sent.
+
+
+## Addendum — 2026-11-29: v16 (documents) scored lower
+
+v16 replaced the answers to the 64 document questions with a code-made document step (paper choice, two full PDF pages plus
+the best sentences, code arithmetic). Public score **0.4599, against 0.4730 for v15 (−0.013)**. Only 64 of 600 answers
+changed, so those answers got clearly worse on average. Side by side, correct verdicts flipped to wrong ones and dates lost
+precision. Cause (my reading): two full pages plus long rules made the 2B model worse at yes/no judgements than the old eight
+short snippets. My own hand read had called the new answers "mixed". Action: `docphase` is off by default
+(`QALOOP_DOCPHASE=1` enables it); v15 remains the best submission. Lesson: with this model less text is better, and a change
+with no oracle should not replace a working context.
