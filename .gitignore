@@ -13,3 +13,6 @@ venv/
 
 # QA-loop run outputs (regenerate with notebooks/04_qa_loop.ipynb)
 eval/runs/
+
+# Output and submissions
+outputs/
