@@ -60,7 +60,7 @@ question + Context + pack_id
   │    Hebrides packs     hebphase       study-area raster/point facts, pair unions, audit budget
   │    point-cloud packs  pointphase     header, class/withheld/first-last counts, extents, Z in metres, density,
   │                                      teaching-grid counts
-  │    document packs     docphase       paper choice, best PDF pages + sentences, arithmetic on question numbers
+  │    document packs     docphase       (OFF, opt-in) paper choice, best PDF pages + sentences, arithmetic on question numbers
   │    table/JSON/vector  tablephase     (OFF, opt-in) exact counts/shares/stats for the columns and values the question names
   │                       sqlphase       row grounding for names/IDs/dates + model-written read-only SQL on typed views
   │
