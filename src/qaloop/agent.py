@@ -503,7 +503,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             for rr in rows_res:
                 used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
             try:                                  # exact counts/shares/stats for the columns and values the question names
-                tfacts, tres = tablephase.facts(q, st)
+                tfacts, tres = tablephase.facts(q, st) if os.environ.get("QALOOP_TABLEPHASE") == "1" else ("", [])
                 if tfacts:
                     rows_block = tfacts + rows_block
                     for rr in tres:
