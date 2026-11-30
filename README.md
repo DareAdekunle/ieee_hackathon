@@ -19,6 +19,7 @@ Competition: <https://zindi.world/competitions/GenAI-for-Good-Challenge> (IEEE H
 | 2026-11-25 | v5 | 0.2542 | Code-made facts for ESA WorldCover rasters and the Seattle LAZ tile; table/GTFS phases |
 | 2026-11-26 | v10 | 0.2717 | + Outer Hebrides facts (24 Qs), share-query SQL repair, Victoria re-run (+0.017) |
 | 2026-11-28 | v15 | 0.4730 | + Helsinki graph, generalised Hebrides/Helsinki key facts, 3DBAG + Seremban, Sanborn (v11–v14 were never submitted; +0.201 over v10) |
+| 2026-11-30 | v17 | pending | v15 + table facts for 131 table/JSON questions (eval_testsrc 0.627 → 0.768) |
 | 2026-11-29 | v16 | 0.4599 | v15 + document phase (full pages, code arithmetic): **worse** (−0.013), reverted; v15 remains the best |
 
 Local numbers are for orientation only: Train (9 questions) 0.81–0.84, `eval_core` pilot 0.63, Test-source table set

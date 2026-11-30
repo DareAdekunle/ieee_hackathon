@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, docphase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
+from . import bagphase, docphase, tablephase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -457,6 +457,13 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             raise
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    elif docphase.applies(st.pack_id):
+        # documents: keep the short retrieved snippets (a long prompt made the 2B model worse, v16) and add only the arithmetic
+        # on numbers the question itself prints, computed by code
+        qc = docphase.question_calcs(str(q.Question))
+        if qc:
+            auto_block += "## Computed by code (arithmetic on numbers printed in the question)\n" + "\n".join("- " + x for x in qc) + "\n\n"
+            sql_trace.append({"action": "doc_arith", "n": len(qc)})
     if "sanborn" in str(st.pack_id):
         try:
             sblock, sres = sanbphase.block(q, st)
@@ -495,6 +502,14 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             rows_block, rows_res = sqlphase.ground(q, st, used)
             for rr in rows_res:
                 used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+            try:                                  # exact counts/shares/stats for the columns and values the question names
+                tfacts, tres = tablephase.facts(q, st)
+                if tfacts:
+                    rows_block = tfacts + rows_block
+                    for rr in tres:
+                        used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+            except Exception as e:
+                sql_trace.append({"action": "table_facts", "error": f"{type(e).__name__}: {e}"[:200]})
             auto_block += rows_block
             sql_block, sql_trace, sql_ok = sqlphase.run(q, st, llm, budget, used, guide_text=gt, rows_block=rows_block)
             auto_block += sql_block
