@@ -195,3 +195,15 @@ with no oracle should not replace a working context.
   for the vector packs, submitted as v15 plus those packs only, after diffing which answers change.
 
 Leaderboard: v1 0.1487 → v3 0.1715 → v5 0.2542 → v10 0.2717 → **v15 0.4730 (best)** → v16 0.4599 → v17 0.4556.
+
+
+## Addendum — 2026-12-01: v18 (vector packs) built
+
+The Zurich, Berlin and RNB packs (96 questions) had no dedicated step; v15 answered many with empty or wrong values ("1 record in
+the circle", "No eligible streets", an 838-row dump). `qaloop/vecphase.py` computes exact facts from the files (planar maths in
+EPSG:2154 / 2056 / 25833, key audits, counts, circle overlap) and, as in the earlier winning phases, the first model call is the
+final answer. Facts are checked by `evalkit/check_vecphase.py` with different methods (9/9 pass). After a first run, verdict
+questions were fixed by adding guide-derived wording to the facts (3D parts are not trees; a null planting year is unknown; an
+explicit "circles do NOT overlap" line) and 33 questions re-run. Two answers kept their v15 text. v18 = v15 + 94 new answers
+(`outputs/submissions/test_20261201_v18.md`); it has not been submitted. Unlike v16/v17, the replaced v15 answers were mostly
+empty or wrong, so this follows the lesson "extend facts to packs with no dedicated step".

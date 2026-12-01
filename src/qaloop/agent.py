@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, docphase, tablephase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
+from . import bagphase, bikephase, docphase, dubphase, enbphase, ethphase, ucdphase, ifcphase, loadphase, vecphase, tablephase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -326,7 +326,26 @@ def _parse(txt: str) -> dict | None:
     return None
 
 
+def _unwrap_json(a: str) -> str:
+    """The model sometimes returns its whole action object as the answer text; keep only its 'answer'."""
+    t = str(a).strip()
+    if t.startswith("{") and '"answer"' in t:
+        try:
+            inner = json.loads(t).get("answer")
+            if inner:
+                return str(inner)
+        except Exception:
+            m = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)', t, re.S)      # truncated JSON: take the answer string
+            if m:
+                try:
+                    return json.loads('"' + m.group(1) + '"')
+                except Exception:
+                    return m.group(1)
+    return a
+
+
 def _clean_answer(a: str) -> str:
+    a = _unwrap_json(a)
     a = re.sub(r"(?m)^\s*#+\s*", "", str(a)).strip()           # no Markdown headings inside an answer
     a = re.sub(r"\s*\n\s*", " ", a)
     return a[:1500] or "The supplied sources do not allow this question to be answered."
@@ -389,7 +408,14 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     schema_nocalc["properties"] = dict(schema["properties"], action={"type": "string", "enum": sorted(names - {"calc"}) + ["final"]})
     final_schema = {"type": "object", "required": ["action", "answer"],
                     "properties": dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": ["final"]})}
-    plan_block, plan = _code_sheets(q)
+    ifc_block, ifc_res = "", []
+    if os.environ.get("QALOOP_IFCPHASE", "1") != "0" and ifcphase.applies(q.pack_id):
+        try:
+            ifc_block, ifc_res = ifcphase.block(q, st)
+        except Exception as e:
+            ifc_block, ifc_res = "", []
+            ifc_err = f"{type(e).__name__}: {e}"[:200]
+    plan_block, plan = ("", []) if ifc_block else _code_sheets(q)   # the workbook only lists requirements: the model holds the data
     try:
         rec_block, rec_ev = records.block(q.pack_id, q.Question)
     except Exception as e:                       # linking must never stop a question
@@ -397,8 +423,13 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
         plan = list(plan) + [f"records error: {e}"]
     lock, unlocked = _lock_target(q), False
     used: list = []
-    auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
-    sql_ok, sql_trace = False, []
+    if ifc_block:
+        auto_block, auto_trace, missing_ready = ifc_block, {}, False
+        for rr in ifc_res:
+            used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+    else:
+        auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
+    sql_ok, sql_trace = False, ([{"action": "raster_facts", "chars": len(ifc_block), "ifc": True}] if ifc_block else [])
     if "gtfs" in st.families() or "archive" in st.families():
         try:
             gblock, gres = gtfsphase.block(q, st)
@@ -439,6 +470,76 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 for rr in bres:
                     used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
                 sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_DUBPHASE", "1") != "0" and dubphase.applies(st.pack_id):
+        try:
+            bblock, bres = dubphase.block(q, st)
+            if bblock:
+                auto_block += bblock
+                for rr in bres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_ETHPHASE", "1") != "0" and ethphase.applies(st.pack_id):
+        try:
+            tblock, tres = ethphase.block(q, st)
+            if tblock:
+                auto_block += tblock
+                for rr in tres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(tblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_UCDPHASE", "1") != "0" and ucdphase.applies(st.pack_id):
+        try:
+            ublock, ures = ucdphase.block(q, st)
+            if ublock:
+                auto_block += ublock
+                for rr in ures:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(ublock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_ENBPHASE", "1") != "0" and enbphase.applies(st.pack_id):
+        try:
+            eblock, eres = enbphase.block(q, st)
+            if eblock:
+                auto_block += eblock
+                for rr in eres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(eblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_BIKEPHASE", "1") != "0" and bikephase.applies(st.pack_id):
+        try:
+            kblock, kres = bikephase.block(q, st)
+            if kblock:
+                auto_block += kblock
+                for rr in kres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(kblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_LOADPHASE", "1") != "0" and loadphase.applies(st.pack_id):
+        try:
+            lblock, lres = loadphase.block(q, st)
+            if lblock:
+                auto_block += lblock
+                for rr in lres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(lblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_VECPHASE", "1") != "0" and vecphase.applies(st.pack_id):
+        try:
+            vblock, vres = vecphase.block(q, st)
+            if vblock:
+                auto_block += vblock
+                for rr in vres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(vblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_DOCPHASE") == "1" and docphase.applies(st.pack_id):   # off by default: v16 scored below v15
@@ -698,6 +799,10 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     if bad:                                    # still untraceable after the rewrite: answer from tool results only
         trace.append({"action": "answer_from_tools", "dropped_numbers": bad, "model_answer": str(final)[:300]})
         final = _from_results(used)
+        if final.startswith("The supplied sources and tools did not return") and "## KEY FACTS" in auto_block:
+            # a facts phase ran: its own lines (computed by code) are a better fallback than 'no value'
+            fl = [x[2:].strip() for x in auto_block.split("\n") if x.startswith("- ")]
+            final = " ".join(fl[:2])[:700] or final
         bad = _unsupported(final, allowed, vals)
     if rec_ev:                                  # records pinned for identifiers named in the question: cite them
         used.append(ToolResult(None, None, list(rec_ev)))

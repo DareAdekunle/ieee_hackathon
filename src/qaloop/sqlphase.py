@@ -87,7 +87,27 @@ def pcon() -> duckdb.DuckDBPyConnection:
     global _PCON
     if _PCON is None:
         _PCON = duckdb.connect()
+        # a model-written cross join of two large tables must raise an error, not exhaust RAM and kill the whole run
+        _PCON.execute("SET memory_limit='3GB'")
+        _PCON.execute("SET max_temp_directory_size='1GB'")
+        _PCON.execute("SET threads=4")
     return _PCON
+
+
+def _exec(stmt: str, seconds: float = 20.0) -> pd.DataFrame:
+    """Run one query with a time limit: a model-written join with no key can otherwise run for hours."""
+    import threading
+    con = pcon()
+    timer = threading.Timer(seconds, con.interrupt)
+    timer.start()
+    try:
+        # results are capped inside the query: a join that multiplies rows must not be materialised in full
+        return con.execute(f"SELECT * FROM ({stmt.strip().rstrip(';')}) AS _q LIMIT 20001").df()
+    except duckdb.InterruptException:
+        raise ValueError(f"the query took longer than {seconds:.0f} s and was stopped: it probably joins two tables without a key; "
+                         "aggregate each table separately (COUNT/SUM/AVG ... FILTER) instead of joining them") from None
+    finally:
+        timer.cancel()
 
 
 # ------------------------------------------------------------------ views
@@ -142,7 +162,7 @@ def _card(name: str, label: str, df: pd.DataFrame, max_cols: int = 45) -> str:
     cols = [c for c in df.columns if c != "geometry"]
     for c in (sorted(cols, key=lambda c: not c.startswith("_")))[:max_cols]:   # helper columns first: never truncated
         isnum = pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
-        s = df[c].astype(str)
+        s = df[c].astype("string").fillna("")          # pandas 3: astype(str) keeps NaN as a float, which crashed the card
         nb = s[(s.str.strip() != "") & (s != "None") & (s != "nan")]
         nu = nb.nunique()
         if 0 < nu <= 12:
@@ -171,7 +191,7 @@ def cards(st) -> tuple[str, dict]:
                 parts.append(_card(vn, src_file(sid) + (f" / {p.stem.split('__', 1)[1]}" if "__" in p.stem else ""), df))
     for name, (sid, lay) in register_vectors(st.source_ids).items():
         df = pcon().execute(f"SELECT * FROM {name} LIMIT 5000").df()
-        n = pcon().execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+        n = pcon().execute(f"SELECT COUNT(*) FROM {name}").fetchall()[0][0]    # fetchone() left the result open and broke every later call
         views[name] = sid
         _FILEVIEW.setdefault(src_file(sid), name)
         _NUMCOLS.update(c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]))
@@ -255,6 +275,35 @@ def _rewire(stmt: str, err: str, views: dict) -> str | None:
     return None
 
 
+def _split_top(s: str) -> list[str]:
+    parts, depth, cur = [], 0, ""
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur); cur = ""
+        else:
+            cur += ch
+    return parts + [cur]
+
+
+def _strip_loc(stmt: str) -> str | None:
+    """'column _record must appear in the GROUP BY': the model added the citation column to an aggregate query. Drop it."""
+    m = re.match(r"(?is)^(\s*select\s+(?:distinct\s+)?)(.*?)(\s+from\b.*)$", stmt.strip())
+    if not m:
+        return None
+    parts = _split_top(m.group(2))
+    keep = [p for p in parts if not re.fullmatch(r'\s*(?:\w+\.)?"?_(?:line|record|fid)"?(?:\s+as\s+\w+)?\s*', p, re.I)]
+    if len(keep) == len(parts) or not keep:
+        return None
+    return m.group(1) + ", ".join(x.strip() for x in keep) + m.group(3)
+
+
+_AGG_Q = re.compile(r"(?i)\bhow many\b|\bshare\b|\bpercent|\bproportion\b|\bnumber of\b|\bcount\b|\btotal\b|\baverage\b|\bmean\b|\bsum\b|\bhow much\b")
+
+
 def _check(query: str, views: dict):
     q = query.strip().rstrip(";").strip()
     if not re.match(r"(?is)^\s*(select|with)\b", q) or re.search(
@@ -266,6 +315,12 @@ def _check(query: str, views: dict):
             m = difflib.get_close_matches(u, list(views), n=1, cutoff=0.8)
             if m:
                 q = re.sub(rf"\b{re.escape(u)}\b", m[0], q)
+    # a join with no key (comma join, CROSS JOIN, JOIN without ON/USING) multiplies two big tables: refuse it before it runs
+    if re.search(r"(?is)\bfrom\s+[\w\".]+(?:\s+(?:as\s+)?(?!where\b|group\b|order\b|limit\b|join\b|left\b|inner\b|having\b)\w+)?\s*,\s*[\w\"]", q) \
+            or re.search(r"(?i)\bcross\s+join\b", q) \
+            or re.search(r"(?is)\bjoin\s+[\w\".]+(?:\s+(?:as\s+)?(?!on\b|using\b)\w+)?\s*(?:where\b|group\b|order\b|limit\b|having\b|$)", q):
+        raise ValueError("a join without a key is not allowed (it multiplies two large tables). Use a single table per query or JOIN ... ON "
+                         "<key> = <key>; or aggregate each table in its own SELECT.")
     used = set(re.findall(r"\b((?:tbl|vec)_[A-Za-z0-9_]+)", q))
     bad = [u for u in used if u not in views and not any(u.startswith(v) for v in views)]
     if bad:
@@ -296,7 +351,7 @@ def _fmt(df: pd.DataFrame) -> str:
     if df.shape == (1, 1):
         return f"{df.columns[0]} = {df.iloc[0, 0]}"
     d = df.head(15).copy()
-    return d.to_string(index=False, max_colwidth=40) + (f"\n… {len(df)} rows in total" if len(df) > 15 else "")
+    return d.to_string(index=False, max_colwidth=40) + (f"\n… {'20,000+' if len(df) > 20000 else len(df)} rows in total" if len(df) > 15 else "")
 
 
 def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4, rows_block: str = ""):
@@ -338,12 +393,14 @@ def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4
                 used_views |= uv
                 stmt = _drop_invented_filters(_repair(stmt), f"{q.Question} {q.Context}")
                 try:
-                    frames.append(pcon().execute(stmt).df())
+                    frames.append(_exec(stmt))
                 except Exception as e1:
                     alt = _rewire(stmt, str(e1), views)
+                    if not alt and "GROUP BY" in str(e1):
+                        alt = _strip_loc(stmt)
                     if not alt:
                         raise
-                    frames.append(pcon().execute(alt).df())
+                    frames.append(_exec(alt))
                     used_views |= set(re.findall(r"\b((?:tbl|vec)_[A-Za-z0-9_]+)", alt))
             query = "; ".join(stmts)
             df = frames[0] if len(frames) == 1 else pd.concat(
@@ -362,6 +419,14 @@ def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4
             errors += 1
             if errors >= 3:
                 break
+            continue
+        if len(df) > 8 and _AGG_Q.search(str(q.Question)) and not re.search(r"(?i)\blist\b|\bwhich\b|\bname\b", str(q.Question)) \
+                and errors < 3 and calls < max_calls:
+            # a count/share/total question must not end in a row listing: ask once for the aggregate itself
+            errors += 1
+            trace.append({"action": "sql", "sql": query[:300], "value": f"{len(df)} rows (aggregate asked)"})
+            msgs.append({"role": "user", "content": f"The query returned {len(df)} rows, but the question asks for a number. Compute it IN the "
+                         "query (COUNT(*) / SUM / AVG, FILTER (WHERE …), 100.0 * … / …) and return one row of named columns."})
             continue
         successes += 1
         text = _fmt(df)
