@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, bikephase, docphase, dubphase, enbphase, ethphase, ucdphase, ifcphase, loadphase, vecphase, tablephase, sanbphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
+from . import bagphase, bikephase, dccphase, desnzphase, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -348,6 +348,7 @@ def _clean_answer(a: str) -> str:
     a = _unwrap_json(a)
     a = re.sub(r"(?m)^\s*#+\s*", "", str(a)).strip()           # no Markdown headings inside an answer
     a = re.sub(r"\s*\n\s*", " ", a)
+    a = re.sub(r"^(ANSWER|Answer)\s*:\s*", "", a)               # the facts blocks' lead label must not leak into the answer
     return a[:1500] or "The supplied sources do not allow this question to be answered."
 
 
@@ -417,7 +418,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             ifc_err = f"{type(e).__name__}: {e}"[:200]
     plan_block, plan = ("", []) if ifc_block else _code_sheets(q)   # the workbook only lists requirements: the model holds the data
     try:
-        rec_block, rec_ev = records.block(q.pack_id, q.Question)
+        rec_block, rec_ev = ("", []) if grdfphase.applies(q.pack_id) else records.block(q.pack_id, q.Question)   # 'P011' is a profile name there, not a record id
     except Exception as e:                       # linking must never stop a question
         rec_block, rec_ev = "", []
         plan = list(plan) + [f"records error: {e}"]
@@ -530,6 +531,76 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 for rr in lres:
                     used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
                 sql_trace.append({"action": "raster_facts", "chars": len(lblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_DESNZPHASE", "1") != "0" and desnzphase.applies(st.pack_id):
+        try:
+            zblock, zres = desnzphase.block(q, st)
+            if zblock:
+                auto_block += zblock
+                for rr in zres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(zblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_SNCFPHASE", "1") != "0" and sncfphase.applies(st.pack_id):
+        try:
+            nblock, nres = sncfphase.block(q, st)
+            if nblock:
+                auto_block += nblock
+                for rr in nres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(nblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_TOULOUSEPHASE", "1") != "0" and toulousephase.applies(st.pack_id):
+        try:
+            tblock, tres = toulousephase.block(q, st)
+            if tblock:
+                auto_block += tblock
+                for rr in tres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(tblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_GRDFPHASE", "1") != "0" and grdfphase.applies(st.pack_id):
+        try:
+            gblock, gres = grdfphase.block(q, st)
+            if gblock:
+                auto_block += gblock
+                for rr in gres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(gblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_DCCPHASE", "1") != "0" and dccphase.applies(st.pack_id):
+        try:
+            cblock, cres = dccphase.block(q, st)
+            if cblock:
+                auto_block += cblock
+                for rr in cres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(cblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_MONTREALPHASE", "1") != "0" and montrealphase.applies(st.pack_id):
+        try:
+            mblock, mres = montrealphase.block(q, st)
+            if mblock:
+                auto_block += mblock
+                for rr in mres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(mblock)})
+        except Exception as e:
+            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if os.environ.get("QALOOP_STATS19PHASE", "1") != "0" and stats19phase.applies(st.pack_id):
+        try:
+            sblock, sres = stats19phase.block(q, st)
+            if sblock:
+                auto_block += sblock
+                for rr in sres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "raster_facts", "chars": len(sblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_VECPHASE", "1") != "0" and vecphase.applies(st.pack_id):
