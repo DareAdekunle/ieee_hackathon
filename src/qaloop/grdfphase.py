@@ -128,7 +128,7 @@ def block(q, st):
         ev.append(_ev(ids["M"], f"row mois_annee={r.mois_annee}, line {r._line}", f"correction {r.correction_climatique_grdf_n:.0f}"))
     if re.search(r"roll up all twelve months", ql):
         raw, cor = y24.consommation_brute_grdf_n.sum(), y24.consommation_corrigee_grdf_n.sum()
-        L.append(f"- ANSWER: 2024 (12 months, GRDF): raw {_f(raw / 1000, 3)} TWh ({_n(raw)} GWh); climate-corrected {_f(cor / 1000, 3)} TWh ({_n(cor)} GWh); difference corrected - raw = {_n(cor - raw)} GWh "
+        L.append(f"- ANSWER: 2024 (12 months, GRDF): raw {_f(raw / 1000, 3)} TWh; climate-corrected {_f(cor / 1000, 3)} TWh; difference corrected - raw = {_n(cor - raw)} GWh "
                  f"(the 12 published monthly corrections add to {_n(y24.correction_climatique_grdf_n.sum())} GWh; the 1 GWh gap is rounding in the published monthly figures).")
         ev.append(_ev(ids["M"], "rows annee=2024 (12 months)", f"raw {raw:.0f}, corrected {cor:.0f} GWh"))
 

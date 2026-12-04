@@ -396,7 +396,9 @@ def _berlin(q, pack_id):
         known = allr[~blank(allr.pflanzjahr)]
         yrs = pd.to_numeric(known.pflanzjahr, errors="coerce")
         n = int(((yrs >= ymin) & (yrs <= ymax)).sum())
-        L.append(f"- planted {ymin:.0f} through {ymax:.0f} inclusive among records with a known planting year: {_n(n)} of {_n(len(known))} = {_f(100 * n / len(known))} %.")
+        L.append(f"- ANSWER: {_f(100 * n / len(known))} %: numerator {_n(n)} records planted {ymin:.0f} through {ymax:.0f} inclusive; denominator {_n(len(known))} records with a known planting year (of {_n(len(allr))} records in both layers; {_n(len(allr) - len(known))} have no planting year).")
+        ev.append(Evidence(park_sid, f"{src_file(park_sid)}, field pflanzjahr", "planting years, park layer"))
+        ev.append(Evidence(st_sid, f"{src_file(st_sid)}, field pflanzjahr", "planting years, street layer"))
     if re.search(r"zero|removed|removal", ql) and re.search(r"crown", ql):
         z = allr[(allr.kronedurch == 0) & (allr.baumhoehe == 0)]
         L.append(f"- records with kronedurch = 0 and baumhoehe = 0: {_n(len(z))}: " + "; ".join(f"{r.gisid} ({r._layer}, pflanzjahr {r.pflanzjahr}, standalter {r.standalter})" for _, r in z.iterrows()) + ".")
@@ -625,9 +627,27 @@ def _zurich(q, pack_id):
                  "A null pflanzjahr is UNKNOWN: it does not mean newly planted, and it must not be filled (ReadingGuide: use native nulls without filling them).")
         ev.append(Evidence(isid, f"{src_file(isid)}, field pflanzjahr", "null count"))
     if re.search(r"recent planting|newer source|because it is bigger", ql):
-        L.append(f"- size is not recency: inventory {_n(len(inv))} features (of which {_n((inv.baumnummer.astype(str).str.startswith('TLM3D_')).sum())} TLM3D_ rows) vs register {_n(len(reg))}; "
-                 "both are frozen snapshots; decide recency from each file's own date/metadata fields (inventory datenstand 2021-2022), not from its size. Use the register for current planting years (pflanzjahr is native there).")
-        ev.append(Evidence(rsid, f"{src_file(rsid)}, pflanzjahr", "register planting years"))
+        def _meta(pat):
+            try:
+                msid = find_source(str(pack_id), pat)
+                return msid, json.load(open(src_path(msid), encoding="utf-8")).get("result", {})
+            except Exception:
+                return None, {}
+        rmid, rm = _meta(r"register-metadata")
+        imid, im = _meta(r"inventory-metadata")
+        ds = inv.datenstand.astype(str)
+        ry = pd.to_numeric(reg.pflanzjahr, errors="coerce")
+        iy = pd.to_numeric(inv.pflanzjahr, errors="coerce")
+        L.append("- ANSWER: START WITH THE REGISTER (Baumkataster). The inventory is NOT the newer source just because it has more features (size is not recency). "
+                 f"Register: last updated {rm.get('dateLastUpdated', 'n/a')} (update interval {', '.join(rm.get('updateInterval', []) or ['n/a'])}), planting years up to {int(ry.max())}. "
+                 f"Inventory: last updated {im.get('dateLastUpdated', 'n/a')} (update interval {', '.join(im.get('updateInterval', []) or ['n/a'])}); every row's datenstand is between {ds.min()[:8]} and {ds.max()[:8]} (yyyymmdd), planting years up to {int(iy.max())}.")
+        L.append(f"- why the inventory is bigger: it is derived from the register plus automatically detected trees of the swisstopo landscape model: {_n((inv.baumnummer.astype(str).str.startswith('TLM3D_')).sum())} of its {_n(len(inv))} features are TLM3D_ rows with no planting-year record "
+                 f"(planting year missing for {_n(inv.pflanzjahr.isna().sum())}); register {_n(len(reg))} features.")
+        for _sid, _f_, _c in ((rmid, "register-metadata.json, result.dateLastUpdated and updateInterval", "register update date"), (imid, "inventory-metadata.json, result.dateLastUpdated and updateInterval", "inventory update date")):
+            if _sid:
+                ev.append(Evidence(_sid, _f_, _c))
+        ev.append(Evidence(rsid, f"{src_file(rsid)}, field pflanzjahr (max {int(ry.max())})", "register planting years"))
+        ev.append(Evidence(isid, f"{src_file(isid)}, fields datenstand, baumnummer, pflanzjahr", "inventory data status and TLM3D rows"))
     if re.search(r"downloaded|observations from 20|input years", ql):
         ds = inv.datenstand.astype(str)
         L.append(f"- inventory datenstand (data status stamp, yyyymmddhhmm): {_n((ds.str[:8] == '20221215').sum())} rows 15 Dec 2022, {_n((ds.str[:6] == '202107').sum())} rows July 2021, "

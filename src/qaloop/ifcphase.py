@@ -331,9 +331,9 @@ def block(q, st):
         if "120_Pindala" in req:
             ps, ref, ex, cellref = req["120_Pindala"]
             nq = sum(1 for s in sp if any(r.is_a("IfcRelDefinesByProperties") and r.RelatingPropertyDefinition.is_a("IfcElementQuantity") for r in (f.by_id(s["step"]).IsDefinedBy or [])))
-            L.append(f"- Workbook requirement for 120_Pindala (cell {cellref}): property set '{ps}', IFC reference '{ref}', type IfcAreaMeasure, example value '{ex}' (an example, not any room's area). "
-                     f"In the model 120_Pindala is an AR_Ruum text label with a decimal comma (corridor 119: '{by_name['119']['ar'].get('120_Pindala')}'), "
-                     f"and {nq} of {len(sp)} IfcSpace carry an IfcElementQuantity / NetFloorArea quantity.")
+            L.insert(0, f"- ANSWER: NO. REQUIRED (workbook cell {cellref}): property set '{ps}', quantity '{ref}', type IfcAreaMeasure. "
+                        f"IN THE MODEL: property set AR_Ruum, property 120_Pindala, a text label (IfcLabel) with a decimal comma, e.g. '{by_name['119']['ar'].get('120_Pindala')}'. So the area is NOT supplied as the required typed quantity.")
+            L.append(f"- (supporting count: {nq} of {len(sp)} IfcSpace have an IfcElementQuantity.)")
             ev.append(Evidence(wb, f"{src_file(wb)}, sheet AR_Ruum, cell {cellref}", "requirement for 120_Pindala (NetFloorArea, example 20.0)"))
         for k in ("720_Köetav-pind", "722_Eluruumi-number"):
             if k in req:

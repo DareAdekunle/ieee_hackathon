@@ -463,12 +463,14 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
         plan = list(plan) + [f"records error: {e}"]
     lock, unlocked = _lock_target(q), False
     used: list = []
+    _auto_res: list = []
     if ifc_block:
         auto_block, auto_trace, missing_ready = ifc_block, {}, False
         for rr in ifc_res:
             used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
     else:
         auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
+        _auto_res = list(used)
     sql_ok, sql_trace = False, ([{"action": "raster_facts", "chars": len(ifc_block), "ifc": True}] if ifc_block else [])
     if "gtfs" in st.families() or "archive" in st.families():
         try:
@@ -965,6 +967,8 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 final += " " + re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", leads[1]).strip()
             trace.append({"action": "answer_from_lead", "missing": miss[:5]})
     if rec_ev:                                  # records pinned for identifiers named in the question: cite them
+        if _auto_res and os.environ.get("QALOOP_EVTIDY", "1") != "0":   # a dedicated phase named its own places: the generic first lookup's sheet is noise
+            used = [r for r in used if not any(r is a for a in _auto_res)]
         used.append(ToolResult(None, None, list(rec_ev)))
     ev, seen = [], set()
     for r in used:

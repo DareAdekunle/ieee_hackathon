@@ -183,6 +183,7 @@ def block(q, st):
         if re.search(r"17/18", qt) and re.search(r"2017/2018", qt) and re.search(r"percentage|divided", ql):
             v, cu = F["17/18"]["value"], R["2017/2018"]["cust"]
             L.append(f"- Average FBE claims 17/18 {v:,.0f} / customer accounts 2017/2018 {int(cu):,} x 100 = {_f(v / cu * 100)} %. This is not a proven coverage rate among eligible households: the numerator is an average number of claims per year, the denominator is all customer accounts (not eligible indigent households), and the periods only loosely match (FBE '17/18' vs utility '2017/2018').")
+            ev.append(Evidence(fsid, f"{src_file(fsid)}, sheet Sheet1, cell {F['17/18']['cell']}", "average FBE claims per year, 17/18"))
         if re.search(r"149 kwh|150 kwh|consumption test", ql):
             L.append("- Catalogue description of the FBE resource: 'Only indigent households who consume less than 150 kWh per month, are eligible.' Under that strict-less-than test, 149 kWh in a month qualifies (149 < 150) and exactly 150 kWh does NOT qualify (150 is not less than 150); this is a historical rule example, not a current entitlement decision.")
             ev.append(Evidence(find_source(pack_id, r"CatalogueRecord\.json"), f"{src_file(find_source(pack_id, r'CatalogueRecord.json'))}, resource 'Annual Free Basic Electricity Claims (2008/2009 - 2017/2018)', description", "eligibility rule: less than 150 kWh per month"))
