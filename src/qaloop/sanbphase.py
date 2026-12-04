@@ -172,6 +172,79 @@ def _fill_mix(sid: str, centre, r: int = 95) -> str:
     return "; ".join(f"{k} {v:.0%}" for k, v in sorted(parts, key=lambda t: -t[1]))
 
 
+def _marks(sid: str, centre, R: int = 450) -> dict:
+    """The filled outline (connected colour region) at/near a label centre and the small marks inside it: storey digit, roof circle / dot, X.
+
+    Colour region by HSV mask + closing; ring or dot = small round ink contour; digits and X from OCR of the outline's crop at 3x (label words skipped)."""
+    import colorsys  # noqa: F401
+    import math
+    import cv2
+    a = np.asarray(maps.image(sid).convert("RGB"))
+    cx, cy = int(centre[0]), int(centre[1])
+    x0, y0 = max(0, cx - R), max(0, cy - R)
+    w = a[y0:cy + R, x0:cx + R]
+    hsv = cv2.cvtColor(w, cv2.COLOR_RGB2HSV)
+    mask = ((hsv[..., 1] >= 0.15 * 255) & (hsv[..., 2] > 0.45 * 255)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
+    ly, lx = cy - y0, cx - x0
+    l = lab[min(ly, lab.shape[0] - 1), min(lx, lab.shape[1] - 1)]
+    if l == 0:
+        ys, xs = np.nonzero(lab)
+        if not len(ys):
+            return {}
+        k = int(((ys - ly) ** 2 + (xs - lx) ** 2).argmin())
+        l = lab[ys[k], xs[k]]
+    bx, by, bw, bh, area = [int(v) for v in stats[l]]
+    if area < 3000 or bw > 2 * R * 0.95 or bh > 2 * R * 0.95:
+        return {}
+    comp = (lab == l).astype(np.uint8)
+    gray = cv2.cvtColor(w, cv2.COLOR_RGB2GRAY)
+    ink = ((gray < 125) & (cv2.dilate(comp, np.ones((15, 15), np.uint8)) > 0)).astype(np.uint8)
+    cnts, hier = cv2.findContours(ink, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    rings, dots = [], []
+    for i, c in enumerate(cnts):
+        if hier[0][i][3] != -1:
+            continue
+        ar = cv2.contourArea(c)
+        per = cv2.arcLength(c, True)
+        if ar < 40 or per == 0:
+            continue
+        circ = 4 * math.pi * ar / (per * per)
+        x, y, ww, hh = cv2.boundingRect(c)
+        if circ > 0.75 and 9 <= ww <= 30 and 9 <= hh <= 30:
+            (rings if hier[0][i][2] != -1 else dots).append((x0 + x + ww // 2, y0 + y + hh // 2))
+    crop = (x0 + bx, y0 + by, x0 + bx + bw, y0 + by + bh)
+    dist = cv2.distanceTransform(comp, cv2.DIST_L2, 3)
+    digit_boxes = []                                    # digit-like ink near the outline's edge (storey number); letters of the label sit deeper inside
+    for i, c in enumerate(cnts):
+        if hier[0][i][3] != -1 or hier[0][i][2] != -1:
+            continue
+        ar = cv2.contourArea(c)
+        x, y, ww, hh = cv2.boundingRect(c)
+        if not (35 <= ar <= 260 and 16 <= hh <= 44 and ww / hh < 0.95):
+            continue
+        if dist[min(y + hh // 2, dist.shape[0] - 1), min(x + ww // 2, dist.shape[1] - 1)] > 70:
+            continue
+        per = cv2.arcLength(c, True)
+        if per and 4 * math.pi * ar / (per * per) > 0.75:
+            continue
+        digit_boxes.append(((x0 + x, y0 + y, x0 + x + ww, y0 + y + hh), ww / hh))
+    toks = []
+    try:
+        im2 = maps.crop(sid, crop, pad=0, save=False, scale=3.0).convert("RGB")
+        r2, _ = _engine()(np.asarray(im2))
+        for b_, t, sc in (r2 or []):
+            t = str(t).strip()
+            if float(sc) > 0.4 and (re.fullmatch(r"[1-9]", t) or re.fullmatch(r"[Xx]", t) or re.fullmatch(r"1\s*[/½]\s*2?", t) or t in ("1½", "2½")):
+                xs_ = [p_[0] for p_ in b_]
+                ys_ = [p_[1] for p_ in b_]
+                toks.append((t.upper(), crop[0] + sum(xs_) / 4 / 3.0, crop[1] + sum(ys_) / 4 / 3.0))
+    except Exception:
+        pass
+    return {"box": crop, "rings": rings, "dots": dots, "tokens": toks, "digits": digit_boxes}
+
+
 # ----------------------------------------------------------------------------- label finding
 _STOP = {"THE", "AND", "OF", "IN", "AT", "NEAR", "BLOCK", "STREET", "STREETS", "SHEET", "MAP", "FOR", "WITH", "FROM", "ST", "NO", "HO"}
 
@@ -419,6 +492,7 @@ def block(q, st):
     placed = []
     storeys = []
     cabins = []
+    marks_lines = []
     for lab in _labels(question)[:3]:
         hit = _find(sheets, lab, want_index=bool(need_index) and not re.search(r"fill|storey|story|roof|colou?r", ql),
                     near=[nm for nm in _STREETS if nm.lower() in ql] or None)
@@ -458,7 +532,7 @@ def block(q, st):
                                pad=0, max_tokens=20, scale=4.0)
                     if t2:
                         storeys.append((part, t2.strip().split("\n")[0][:6]))
-                        add_ev(psid, sbox, f"storey number printed in the top-left corner of the outline holding {part}")
+                        add_ev(psid, sbox, f"storey number read at the corner of the outline holding {part}")
                 except Exception:
                     pass
         cbox = (cx - 380, cy - 380, cx + 380, cy + 380)
@@ -495,9 +569,31 @@ def block(q, st):
             mix = _fill_mix(sid, (cx, cy))
         except Exception:
             mix = ""
+        if mix and re.search(r"\bfill\b|colou?r", ql) and not re.search(r"yellow", ql):
+            _top = mix.split("; ")[0]
+            _nm = "BRICK (the key's red)" if _top.startswith("pink") else "FRAME (the key's yellow)" if _top.startswith("yellow") else "STONE (the key's blue)" if _top.startswith("blue") else "SPECIALS (the key's green)"
+            marks_lines.append(f"FILL of {lab}: mostly {_top.split(' (')[0]} -> {_nm}")
         if mix:
             t = re.sub(r"(?im)^\W*FILL COLOUR[^\n]*\n?", "", t or "")          # the vision model often reads the neighbour's colour; the measured mix on the label wins
             colour = f"{colour}\n  colour mix directly on the label's own outline (a building may be split, e.g. brick front and frame rear; a blue or green patch next to it belongs to a neighbour): {mix}"
+        if re.search(r"roof", ql):
+            try:
+                mk = _marks(sid, (cx, cy))
+                if mk:
+                    xs_ = [t_ for t_ in mk["tokens"] if t_[0] == "X"]
+                    if len(mk["rings"]) == 1 and not mk["dots"] and not xs_:
+                        roofm = "exactly ONE empty circle (ring) inside the outline and no X: by the key an empty circle = SLATE OR TIN roof (not shingle, which is X; not composition, which is a filled dot)"
+                    elif len(mk["dots"]) == 1 and not mk["rings"] and not xs_:
+                        roofm = "exactly ONE filled dot inside the outline and no X: by the key a filled dot = COMPOSITION roof"
+                    elif xs_ and not mk["rings"] and not mk["dots"]:
+                        roofm = "an X inside the outline and no circle or dot: by the key X = SHINGLE roof"
+                    else:
+                        roofm = ""
+                    if roofm:
+                        marks_lines.append(f"ROOF MARK of {lab} (measured on the outlined building, not read by the vision model): {roofm}.")
+                        add_ev(sid, mk["box"], f"roof mark inside the outline of {lab}")
+            except Exception:
+                pass
         if re.search(r"relative to|which side|where is", ql):
             try:
                 d_ = _ocr(sid)
@@ -614,6 +710,8 @@ def block(q, st):
     if re.search(r"uncolou?red|open space|shortcut|pedestrian|right of way|access", ql):
         facts.append("OPEN SPACE RULE: paper left uncoloured carries no construction class; the map does not say it is public, passable, owned, legally open or unchanged today. "
                      "A 1886 insurance plan cannot support a present-day route: answer No, and say why.")
+    for ml in marks_lines:
+        facts.insert(0, ("ANSWER (fill): " if ml.startswith("FILL") else "ANSWER (roof symbol): ") + ml)
     if cabins:
         n_, others = cabins[0]
         facts.insert(0, f"ANSWER (count): {n_} Miner's Cabins stand in a column beside the fire-engine house (yellow = frame construction), counted from the colour of the rectangles next to the 'MINER'S CABINS' label"
@@ -624,6 +722,8 @@ def block(q, st):
         facts.insert(0, "ANSWER (storey numbers read from each outline's top-left corner): " + "; ".join(f"{l} = {v}" for l, v in storeys) + ". " +
                      ("The numbers DIFFER, so the parts are different height classes and must NOT both be labelled with one storey count (1½ means one and a half storeys, not two)."
                       if len(set(vals)) > 1 else "The numbers agree."))
+        if len(set(vals)) > 1 and re.search(r"\bcan i\b|\bcould (i|we)\b|\bcan we\b|just label|\bboth\b", ql):
+            facts.insert(1, "ANSWER (verdict): NO - you cannot label both parts with the same storey count: " + " and ".join(f"{l} is {v}" for l, v in storeys) + " (1½ is one and a half storeys, not two).")
     if re.search(r"two.storey|storey count|storeys", ql) and re.search(r"stage|theatre|theater|hall", ql):
         facts.append("STOREYS: read the number printed inside EACH outline separately (a part may show a different count); do not merge two parts into one label unless both numbers match; "
                      "say which number belongs to which part, and that a different number means a different height class.")
