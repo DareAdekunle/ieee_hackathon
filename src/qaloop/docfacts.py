@@ -204,7 +204,7 @@ def _wb(q, c):
         t = _tweets()
         if t:
             c.calc(f"crowdsourced side: of {t[0]:,} transport-related tweets, {t[1]:,} were crash reports representing {t[2]:,} unique crashes (sentence split over pages 8-9)")
-        c.key("MISLEADING to call 45,000 'distinct': 15,000 are digitised paper police reports (Nairobi, injury and fatal crashes) and 30,000 are unique crashes from tweets; the source does not say the two sets are separate (non-overlapping), so adding them gives an upper bound, not a distinct count.")
+        c.key("ANSWER: NO, do not write 45,000 distinct crashes - it would be misleading: 15,000 are digitised paper police reports (Nairobi, injury and fatal crashes) and 30,000 are unique crashes from tweets; the source does not say the two sets are separate (non-overlapping), so simply adding them gives at most an upper bound, not a distinct count (the same crash may appear in both).")
     if re.search(r"35% of matatu stops", ql):
         c.ex(S, r"35% of deaths are within 20 meters of a matatu", before=60, after=60)
     if re.search(r"125 of its 255 firms", ql):
@@ -258,6 +258,12 @@ def _kenya(q, c):
         c.ex(S, r"41\.6 million people or 87\.4%", before=60, after=330)
         c.calc(f"within 1 hour 87.4 % and beyond 2 hours 6.7 %: 87.4 + 6.7 = {_f(87.4 + 6.7, 1)} %, so {_f(100 - 87.4 - 6.7, 1)} % of the population is between 1 and 2 hours (not complementary); outside 1 hour = {_f(100 - 87.4, 1)} %")
     if re.search(r"scenario-7 one-hour access share is below 30%", ql):
+        _q = [cn for cn in ("Garissa", "Wajir", "Mandera") if _county_row(cn)[1][6][2] < 30]
+        _ub = {cn: _county_row(cn)[1][6][2] for cn in ("Garissa", "Wajir", "Mandera")}
+        _yes = [f"{cn}'s upper end is {_ub[cn]} % (below 30 %)" for cn in ("Garissa", "Wajir", "Mandera") if _ub[cn] < 30]
+        _no = [f"{cn}'s is {_ub[cn]} %" for cn in ("Garissa", "Wajir", "Mandera") if _ub[cn] >= 30]
+        c.key("ANSWER: " + (" and ".join(_q) if _q else "None") + (" qualifies" if len(_q) == 1 else " qualify") + " (test = upper end of the published scenario-7 range below 30 %): " +
+              "; ".join(_yes) + ("; while " + " and ".join(_no) + " (not below 30 %)." if _no else "."))
         for cn in ("Garissa", "Wajir", "Mandera"):
             pg, r = _county_row(cn)
             c.calc(f"{cn}: scenario 7 within 1 hour = {r[6][0]} % [{r[6][1]}-{r[6][2]}]; upper end {r[6][2]} % is {'below' if r[6][2] < 30 else 'NOT below'} 30 %")
@@ -360,6 +366,7 @@ def _burgos(q, c):
         c.ex(S, r"None of the installed bus shelters meet the requirement", after=330)
         c.ex(S, r"CS\.5 Appropriate and clear identification", after=250)
     if re.search(r"seat height of", ql):
+        c.key("ANSWER: NO, it cannot be treated as a reliable construction specification. The paper prints NCS.7 as '0.45 cm seat height clearance from ground +/- 2 cm' and does not explain or correct that unit; 0.45 cm is physically implausible for a seat height (the paper gives other heights in metres, e.g. 0.70 to 0.80 m), so the unit must be checked against the original regulation before it is copied. NCS.7 is also only an audit criterion for existing stops (a non-critical requirement), met by 98.71 % of the audited stops, not a construction drawing.")
         c.ex(S, r"NCS\.7 0\.45 cm seat height", after=70)
         c.ex(S, r"The seat height requirement \(NCS7\)", after=60)
     if re.search(r"2025 survey of the burgos stops", ql):

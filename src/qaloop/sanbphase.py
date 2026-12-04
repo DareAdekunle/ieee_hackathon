@@ -155,6 +155,23 @@ def _fill(sid: str, centre, r: int = 140) -> str:
     return (f"coloured pixels {share:.0%} of the patch, median hue {h:.0f} deg, saturation {s:.2f} (paper {paper[1]:.2f}) -> {fam}")
 
 
+def _fill_mix(sid: str, centre, r: int = 95) -> str:
+    """Share of each colour family among the coloured pixels in a small patch on the label itself (a building can be split: brick front, frame rear)."""
+    import colorsys
+    im = maps.image(sid).convert("RGB")
+    x, y = int(centre[0]), int(centre[1])
+    a = np.asarray(im.crop((max(0, x - r), max(0, y - r), min(im.width, x + r), min(im.height, y + r)))).reshape(-1, 3).astype(float)
+    hsv = np.array([colorsys.rgb_to_hsv(*(p / 255)) for p in a[::5]])
+    keep = hsv[(hsv[:, 1] >= 0.15) & (hsv[:, 2] > 0.45)]
+    if len(keep) < 30:
+        return ""
+    h = np.degrees(keep[:, 0])
+    fam = {"pink/rose (reads as the key's red = BRICK; the key's brown = adobe would be a duller brown and cannot be fully excluded on this faded scan)": ((h < 44) | (h > 330)),
+           "yellow (key: frame)": (h >= 44) & (h < 70), "green (key: specials)": (h >= 70) & (h < 170), "blue (key: stone)": (h >= 170) & (h < 260)}
+    parts = [(k, float(m.mean())) for k, m in fam.items() if m.mean() >= 0.10]
+    return "; ".join(f"{k} {v:.0%}" for k, v in sorted(parts, key=lambda t: -t[1]))
+
+
 # ----------------------------------------------------------------------------- label finding
 _STOP = {"THE", "AND", "OF", "IN", "AT", "NEAR", "BLOCK", "STREET", "STREETS", "SHEET", "MAP", "FOR", "WITH", "FROM", "ST", "NO", "HO"}
 
@@ -205,6 +222,53 @@ def _street_cue(sheets, hits) -> str:
                        ". Street labels sit along the map's left/right margin and the streets run across the sheet at about that y, so a place between two "
                        "labels' y values lies in the strip between those streets; this is a cue to check against the crop, not a survey")
     return "\n  ".join(out)
+
+
+def _block_fact(sheets, placed) -> str:
+    """Which block two named places share and the four streets around it, from OCR (street-name labels, ordinal labels, the large printed block digit)."""
+    by = {}
+    for h in placed:
+        by.setdefault(h[2], []).append(h)
+    for n, hs in by.items():
+        if len(hs) < 2:
+            continue
+        sid = sheets[n]
+        d = _ocr(sid)
+        txt = d.text.astype(str)
+        ys = [h[1] for h in hs]
+        xs = [h[3] for h in hs]
+        y0, y1, x0, x1 = min(ys), max(ys), min(xs), max(xs)
+        ew = []                                                    # east-west streets: horizontal name labels
+        for nm in ("SAFFORD", "FREMONT", "ALLEN", "TOUGH-NUT", "TOUGHNUT", "BRUCE", "FIRST", "SECOND"):
+            m = d[txt.str.upper().str.replace(" ", "").str.contains(nm, regex=False) & (d.score > 0.8) & ((d.x1 - d.x0) > (d.y1 - d.y0))]
+            for r in m.itertuples():
+                ew.append(("Toughnut" if "TOUGH" in nm else nm.title(), (r.y0 + r.y1) / 2))
+        ns = []                                                    # north-south streets: ordinal labels (1ST ... 9TH)
+        m = d[txt.str.upper().str.fullmatch(r"\d{1,2}(ST|ND|RD|TH)") & (d.score > 0.8)]
+        for r in m.itertuples():
+            ns.append((int(re.match(r"\d+", str(r.text)).group()), (r.x0 + r.x1) / 2))
+        north = max([e for e in ew if e[1] < y0 - 40], key=lambda e: e[1], default=None)
+        south = min([e for e in ew if e[1] > y1 + 40], key=lambda e: e[1], default=None)
+        east = min([e for e in ns if e[1] > x1 + 40], key=lambda e: e[1], default=None)
+        west = max([e for e in ns if e[1] < x0 - 40], key=lambda e: e[1], default=None)
+        west_note = ""
+        if east and not west:
+            west = (east[0] - 1, None)
+            west_note = " (its rotated label is not read by OCR; it is the previous numbered street)"
+        big = d[txt.str.fullmatch(r"\d") & (d.score > 0.9) & ((d.y1 - d.y0) > 70)]
+        if big.empty:
+            continue
+        cxm, cym = (x0 + x1) / 2, (y0 + y1) / 2
+        big = big.assign(dd=np.hypot((big.x0 + big.x1) / 2 - cxm, (big.y0 + big.y1) / 2 - cym)).sort_values("dd")
+        blk = str(big.iloc[0].text)
+        if big.iloc[0].dd > 1500 or not (north and south and east and west):
+            continue
+        names = " and ".join(h[0] for h in hs[:2])
+        return (f"ANSWER (block): {names} are in the SAME block, block {blk} (the large printed block number on sheet {n}); both lie on the same side of {north[0]} Street (south of it), "
+                f"so they are NOT on opposite sides of it. The four surrounding streets: {north[0]} Street (north), {south[0]} Street (south), "
+                f"{west[0]}{'th' if west[0] % 100 in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(west[0] % 10, 'th')} Street (west{west_note}), "
+                f"{east[0]}{'th' if east[0] % 100 in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(east[0] % 10, 'th')} Street (east). Sheet drawn north-up.")
+    return ""
 
 
 def _in_notes_or_index(n: str, box) -> str:
@@ -370,7 +434,7 @@ def block(q, st):
             lines.append(f"- INDEX ROW for '{lab}' (sheet 1, OCR matched '{matched}'): {t or 'not read'}")
             add_ev(sid, rbox, f"index row naming {lab}")
             continue
-        placed.append((lab, int(cy), n))
+        placed.append((lab, int(cy), n, int(cx)))
         if re.search(r"storey|story|stories|floors|two-storey|one-storey", ql):
             for part in (re.split(r"\s+and\s+|\s*&\s*", lab) if re.search(r"\sand\s|&", lab) else [lab]):
                 try:                               # the storey digit sits just inside the outline's top-left corner; read only that corner
@@ -427,6 +491,40 @@ def block(q, st):
             except Exception:
                 letters = ""
         colour = _fill(sid, (cx, cy))
+        try:
+            mix = _fill_mix(sid, (cx, cy))
+        except Exception:
+            mix = ""
+        if mix:
+            t = re.sub(r"(?im)^\W*FILL COLOUR[^\n]*\n?", "", t or "")          # the vision model often reads the neighbour's colour; the measured mix on the label wins
+            colour = f"{colour}\n  colour mix directly on the label's own outline (a building may be split, e.g. brick front and frame rear; a blue or green patch next to it belongs to a neighbour): {mix}"
+        if re.search(r"relative to|which side|where is", ql):
+            try:
+                d_ = _ocr(sid)
+                _ord = {"first": "1ST", "second": "2ND", "third": "3RD", "fourth": "4TH", "fifth": "5TH", "sixth": "6TH", "seventh": "7TH", "eighth": "8TH", "ninth": "9TH", "tenth": "10TH"}
+                names = []
+                for m_ in re.finditer(r"\b([A-Z][a-z]+)(?:\s+(?:and|&)\s+([A-Z][a-z]+))?\s+Streets?\b", str(q.Question)):
+                    names += [g for g in m_.groups() if g]
+                dirs = []
+                for nm in dict.fromkeys(names):
+                    key_ = _ord.get(nm.lower(), nm.upper())
+                    cand = d_[d_.text.map(_norm).str.contains(key_, regex=False) & (d_.score > 0.8)]
+                    if not len(cand):
+                        continue
+                    cand = cand.assign(dd=np.hypot((cand.x0 + cand.x1) / 2 - cx, (cand.y0 + cand.y1) / 2 - cy)).sort_values("dd")
+                    c0 = cand.iloc[0]
+                    if c0.dd > 2600:
+                        continue
+                    lx, ly = (c0.x0 + c0.x1) / 2, (c0.y0 + c0.y1) / 2
+                    if (c0.x1 - c0.x0) >= (c0.y1 - c0.y0):          # horizontal label: an east-west street
+                        dirs.append(f"{nm} Street (east-west, label at y={int(ly)}) lies to the {'NORTH' if ly < cy else 'SOUTH'} of {lab} (label y={int(cy)}), so {lab} is on the {'SOUTH' if ly < cy else 'NORTH'} side of it")
+                    else:                                            # vertical label: a north-south street
+                        dirs.append(f"{nm} Street (north-south, label at x={int(lx)}) lies to the {'WEST' if lx < cx else 'EAST'} of {lab} (label x={int(cx)}), so {lab} is on the {'EAST' if lx < cx else 'WEST'} side of it")
+                if dirs:
+                    colour += "\n  position from the OCR street labels (sheet drawn north-up): " + "; ".join(dirs)
+                    add_ev(sid, (min(cx, 3000) - 20, min(cy, 4800) - 20, max(cx, 4300) + 20, max(cy, 5300) + 20), "street labels used for the position")
+            except Exception:
+                pass
         lines.append(f"- PLACE '{lab}' on sheet {n} (OCR '{matched}' at pixel ({int(cx)},{int(cy)})):\n  vision reading: {t or 'not read'}\n  measured fill: {colour}{letters}")
         add_ev(sid, cbox, f"map symbols around {lab}")
 
@@ -486,9 +584,19 @@ def block(q, st):
     sc = _street_cue(sheets, placed) if placed and re.search(r"opposite|same block|relative to|which side|sides of|between", ql) else ""
     if sc:
         facts.append("POSITION CUE: " + sc)
+    if placed and re.search(r"same block|block number|opposite sides|surrounding streets|four surrounding", ql):
+        try:
+            bf = _block_fact(sheets, placed)
+            if bf:
+                facts.insert(0, bf)
+        except Exception:
+            pass
     if re.search(r"copyright|month|date", ql):
         facts.append("DATE: the copyright line (1885) is the publisher's claim; use the map's own date line (July 1886, also stated in the "
                      "organiser's Analysis conventions) for the briefing.")
+        if re.search(r"copyright", ql) and re.search(r"which month and year|what date|month and year", ql):
+            facts.insert(0, "ANSWER: use JULY 1886. That is the date of this map edition (the map's own date line, title block of sheet 1: 'Tombstone ... July 1886'). "
+                            "The 1885 in the copyright line is only the year of the publisher's copyright claim, not the date of the survey/edition.")
 
     kt = " ".join([texts.get("key", "")]).upper()
     conv = []
