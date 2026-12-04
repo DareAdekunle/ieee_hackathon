@@ -239,4 +239,23 @@ def block(q, st) -> tuple[str, list]:
         KEY.append(f"NO: all seven weekday flags are 1 but start_date = end_date = {D['cal'].start_date.iloc[0]}, i.e. the calendar covers only 3 November 2026; it cannot be assumed for tomorrow/other dates, and these are scheduled snapshot times.")
     txt = "## Seremban GTFS facts computed by code (exact; both operator archives, service date 2026-11-03, scheduled timetable)\n"
     txt += ("KEY FACTS FOR THIS QUESTION:\n" + "\n".join("* " + k for k in KEY) + "\n\nDETAIL:\n" if KEY else "") + "\n".join(L) + "\n\n"
+    ev = _evidence(q, D, a_id, b_id, ev)
     return txt, [ToolResult(None, None, ev)]
+
+
+def _evidence(q, D, a_id, b_id, ev0):
+    """Cite the route ids, stop names and clock times the question names, in the feed file that holds them."""
+    qt = str(q.Question)
+    up = qt.upper()
+    out = []
+    routes = [r for r in dict.fromkeys(D["routes"].route_id.astype(str)) if re.search(rf"(?<![A-Z0-9]){re.escape(r)}(?![A-Z0-9])", up)]
+    names = [n for n in dict.fromkeys(D["stops"].stop_name.dropna().astype(str)) if len(n) > 5 and _g(n) and _g(n) in _g(qt)]
+    times = list(dict.fromkeys(re.findall(r"\b\d{1,2}:\d{2}\b", qt)))
+    for tag, sid in (("A", a_id), ("B", b_id)):
+        r_here = [r for r in routes if r in set(D["routes"][D["routes"].feed == tag].route_id)]
+        n_here = [n for n in names if n in set(D["stops"][D["stops"].feed == tag].stop_name)]
+        if r_here:
+            out.append(Evidence(sid, f"{src_file(sid)}, routes.txt, route_id = {', '.join(r_here)}; trips.txt and stop_times.txt rows of those routes", "scheduled trips of the named route(s)"))
+        if n_here:
+            out.append(Evidence(sid, f"{src_file(sid)}, stops.txt, stop_name = {', '.join(n_here[:3])}; stop_times.txt rows at those stops" + (f" around {', '.join(times[:3])}" if times else ""), "stop records and scheduled times at the named place(s)"))
+    return out or ev0

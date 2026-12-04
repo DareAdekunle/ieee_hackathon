@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, bikephase, dccphase, desnzphase, docfacts, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, graphphase, hebphase, pointphase, rasterphase, sqlphase
+from . import bagphase, bikephase, dccphase, desnzphase, docfacts, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -349,6 +349,9 @@ def _clean_answer(a: str) -> str:
     a = re.sub(r"(?m)^\s*#+\s*", "", str(a)).strip()           # no Markdown headings inside an answer
     a = re.sub(r"\s*\n\s*", " ", a)
     a = re.sub(r"^(ANSWER|Answer)\s*:\s*", "", a)               # the facts blocks' lead label must not leak into the answer
+    a = re.sub(r"(?i)^(?:based on|according to|per) the ['\"\u2018\u201c]?(?:computed by code|key facts)['\"\u2019\u201d]? (?:block|section)(?: in \S+(?: \| \S+)?)?,?\s*", "", a)   # prompt scaffolding is not a source
+    a = re.sub(r"(?i)[;,]? (?:and )?the ['\"\u2018\u201c]?computed by code['\"\u2019\u201d]? block (?:confirms|shows|states|says)", "; the data confirm", a)
+    a = a[:1].upper() + a[1:] if a else a
     return a[:1500] or "The supplied sources do not allow this question to be answered."
 
 
@@ -360,6 +363,42 @@ def _snippet(text, n=110):
 def _claim_for(line, answer):
     """Third evidence field when a tool gave none: say what the cited location was used for."""
     return "location consulted for this answer" if "insufficient" not in answer.lower() else "searched; does not contain the requested value"
+
+
+def _tidy_evidence(ev, answer, question="", source_ids=None):
+    """Give every line a claim that says what it supports (the answer's own first sentence when the line has only a placeholder or a raw facts
+    line), and drop retrieval snippets ('columns' cards, '[file · N rows]' text) when better lines exist."""
+    from . import evidence as E
+    if os.environ.get("QALOOP_EVTIDY", "1") == "0":
+        return [e if e.count("|") >= 2 else e + " | " + _claim_for(e, answer) for e in ev]
+    ans_claim = E.claim_from(answer)
+    rows = []
+    for e in ev:
+        parts = [x.strip() for x in e.split(" | ", 2)]
+        if len(parts) < 3:
+            parts += [""] * (3 - len(parts))
+        sid, loc, claim = parts
+        noise = loc.endswith(", columns") or claim.startswith("[") or claim.endswith("…")      # a retrieval snippet, not a claim-specific locator
+        if not noise and (not claim or claim.startswith("location consulted") or claim.startswith("- ")) and "insufficient" not in answer.lower():
+            claim = ans_claim
+        rows.append([sid, loc, claim, noise])
+    good = [r for r in rows if not r[3]]
+    if not good and source_ids:                                    # a facts block with no evidence of its own: name the files and columns the question mentions
+        for line in E.infer_lines(source_ids, question, ans_claim):
+            sid, loc, claim = [x.strip() for x in line.split(" | ", 2)]
+            rows.append([sid, loc, claim, False])
+        good = [r for r in rows if not r[3]]
+    if good:
+        qw = {w for w in re.findall(r"[a-z0-9_]{5,}", question.lower())}
+        passages = [r for r in rows if r[3] and not r[2].startswith("[") and not re.search(r", columns?(?: \w+)?$", r[1])      # a quoted source passage, not a column card
+                    and len(qw & set(re.findall(r"[a-z0-9_]{5,}", r[2].lower()))) >= 2]                                         # that shares words with the question
+        rows = good + passages[:max(0, 2 - len(good))]
+    out, seen = [], set()
+    for sid, loc, claim, _ in rows:
+        line = f"{sid} | {loc} | {claim}"
+        if line not in seen:
+            seen.add(line); out.append(line)
+    return out
 
 
 def _fallback_evidence(hits, guides_src, answer, n=3):
@@ -433,7 +472,11 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     sql_ok, sql_trace = False, ([{"action": "raster_facts", "chars": len(ifc_block), "ifc": True}] if ifc_block else [])
     if "gtfs" in st.families() or "archive" in st.families():
         try:
-            gblock, gres = gtfsphase.block(q, st)
+            gblock, gres = ("", [])
+            if os.environ.get("QALOOP_VICPHASE", "1") != "0" and vicphase.applies(st.pack_id):
+                gblock, gres = vicphase.block(q, st)
+            if not gblock:
+                gblock, gres = gtfsphase.block(q, st)
             if gblock:
                 auto_block += gblock
                 for rr in gres:
@@ -475,7 +518,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_DUBPHASE", "1") != "0" and dubphase.applies(st.pack_id):
         try:
-            bblock, bres = dubphase.block(q, st)
+            bblock, bres = routes.block(dubphase, q, st)
             if bblock:
                 auto_block += bblock
                 for rr in bres:
@@ -485,7 +528,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_ETHPHASE", "1") != "0" and ethphase.applies(st.pack_id):
         try:
-            tblock, tres = ethphase.block(q, st)
+            tblock, tres = routes.block(ethphase, q, st)
             if tblock:
                 auto_block += tblock
                 for rr in tres:
@@ -495,7 +538,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_UCDPHASE", "1") != "0" and ucdphase.applies(st.pack_id):
         try:
-            ublock, ures = ucdphase.block(q, st)
+            ublock, ures = routes.block(ucdphase, q, st)
             if ublock:
                 auto_block += ublock
                 for rr in ures:
@@ -505,7 +548,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_ENBPHASE", "1") != "0" and enbphase.applies(st.pack_id):
         try:
-            eblock, eres = enbphase.block(q, st)
+            eblock, eres = routes.block(enbphase, q, st)
             if eblock:
                 auto_block += eblock
                 for rr in eres:
@@ -515,7 +558,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_BIKEPHASE", "1") != "0" and bikephase.applies(st.pack_id):
         try:
-            kblock, kres = bikephase.block(q, st)
+            kblock, kres = routes.block(bikephase, q, st)
             if kblock:
                 auto_block += kblock
                 for rr in kres:
@@ -525,7 +568,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_LOADPHASE", "1") != "0" and loadphase.applies(st.pack_id):
         try:
-            lblock, lres = loadphase.block(q, st)
+            lblock, lres = routes.block(loadphase, q, st)
             if lblock:
                 auto_block += lblock
                 for rr in lres:
@@ -545,7 +588,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_DESNZPHASE", "1") != "0" and desnzphase.applies(st.pack_id):
         try:
-            zblock, zres = desnzphase.block(q, st)
+            zblock, zres = routes.block(desnzphase, q, st)
             if zblock:
                 auto_block += zblock
                 for rr in zres:
@@ -555,7 +598,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_SNCFPHASE", "1") != "0" and sncfphase.applies(st.pack_id):
         try:
-            nblock, nres = sncfphase.block(q, st)
+            nblock, nres = routes.block(sncfphase, q, st)
             if nblock:
                 auto_block += nblock
                 for rr in nres:
@@ -565,7 +608,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_TOULOUSEPHASE", "1") != "0" and toulousephase.applies(st.pack_id):
         try:
-            tblock, tres = toulousephase.block(q, st)
+            tblock, tres = routes.block(toulousephase, q, st)
             if tblock:
                 auto_block += tblock
                 for rr in tres:
@@ -575,7 +618,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_GRDFPHASE", "1") != "0" and grdfphase.applies(st.pack_id):
         try:
-            gblock, gres = grdfphase.block(q, st)
+            gblock, gres = routes.block(grdfphase, q, st)
             if gblock:
                 auto_block += gblock
                 for rr in gres:
@@ -585,7 +628,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_DCCPHASE", "1") != "0" and dccphase.applies(st.pack_id):
         try:
-            cblock, cres = dccphase.block(q, st)
+            cblock, cres = routes.block(dccphase, q, st)
             if cblock:
                 auto_block += cblock
                 for rr in cres:
@@ -595,7 +638,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_MONTREALPHASE", "1") != "0" and montrealphase.applies(st.pack_id):
         try:
-            mblock, mres = montrealphase.block(q, st)
+            mblock, mres = routes.block(montrealphase, q, st)
             if mblock:
                 auto_block += mblock
                 for rr in mres:
@@ -605,7 +648,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_STATS19PHASE", "1") != "0" and stats19phase.applies(st.pack_id):
         try:
-            sblock, sres = stats19phase.block(q, st)
+            sblock, sres = routes.block(stats19phase, q, st)
             if sblock:
                 auto_block += sblock
                 for rr in sres:
@@ -660,7 +703,11 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if "pointcloud" in st.families() and "hebrides" not in str(st.pack_id):
         try:
-            pblock, pres = pointphase.block(q, st)
+            pblock, pres = ("", [])
+            if os.environ.get("QALOOP_SEAPHASE", "1") != "0" and seaphase.applies(st.pack_id):
+                pblock, pres = seaphase.block(q, st)
+            if not pblock:
+                pblock, pres = pointphase.block(q, st)
             if pblock:
                 auto_block += pblock
                 for rr in pres:
@@ -670,7 +717,11 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if "raster" in st.families() and "hebrides" not in str(st.pack_id):
         try:
-            rblock, rres = rasterphase.block(q, st)
+            rblock, rres = ("", [])
+            if os.environ.get("QALOOP_ESAPHASE", "1") != "0" and esaphase.applies(st.pack_id):
+                rblock, rres = esaphase.block(q, st)
+            if not rblock:
+                rblock, rres = rasterphase.block(q, st)
             if rblock:
                 auto_block += rblock
                 for rr in rres:
@@ -885,6 +936,34 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             fl = [x[2:].strip() for x in auto_block.split("\n") if x.startswith("- ")]
             final = " ".join(fl[:2])[:700] or final
         bad = _unsupported(final, allowed, vals)
+    # a facts phase wrote lead ANSWER lines: the final answer must keep their main numbers and Yes/No (up to 2 repair calls, then the lead itself)
+    leads = _lead_lines(auto_block) if os.environ.get("QALOOP_LEADCHECK") == "1" else []   # opt-in: it cannot tell required numbers from supporting ones (18 of 87 good answers flagged)
+    if leads and final:
+        miss = _lead_missing(leads, final, f"{q.Question} {q.Context}")
+        tries = 0
+        while miss and tries < 2 and budget.calls_left >= 1 and budget.tokens_left >= FINAL_TOKENS:
+            tries += 1
+            msgs2 = list(msgs) + [{"role": "assistant", "content": json.dumps({"action": "final", "answer": final}, ensure_ascii=False)},
+                                  {"role": "user", "content": (
+                                      "Check: your answer does not match the KEY FACTS block. " + "; ".join(miss[:5]) + ". "
+                                      "Rewrite the final answer in one to three sentences (start with Yes or No only if the ANSWER line below starts with YES or NO), then copy these values exactly as the "
+                                      "KEY FACTS 'ANSWER' line states them: " + " | ".join(l[:350] for l in leads[:2]) + " Action: final.")}]
+            try:
+                act = _parse(llm.chat(msgs2, budget, purpose="lead_check", schema=final_schema, max_tokens=FINAL_TOKENS)) or {}
+                alt = act.get("answer")
+                if alt:
+                    m2 = _lead_missing(leads, alt, f"{q.Question} {q.Context}")
+                    trace.append({"action": "lead_check", "missing": miss[:5], "after": m2[:5]})
+                    if len(m2) < len(miss) and not _unsupported(alt, allowed, vals):
+                        final, miss = alt, m2
+            except BudgetExceeded:
+                trace.append({"error": "budget: no call left for the lead check"})
+                break
+        if miss:                                 # the code-made lead is the better answer than a draft that contradicts it
+            final = re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", leads[0]).strip()
+            if len(leads) > 1 and len(final) < 400:
+                final += " " + re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", leads[1]).strip()
+            trace.append({"action": "answer_from_lead", "missing": miss[:5]})
     if rec_ev:                                  # records pinned for identifiers named in the question: cite them
         used.append(ToolResult(None, None, list(rec_ev)))
     ev, seen = [], set()
@@ -903,11 +982,63 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             line = re.sub(r"[\r\n]+", " ", e.line())
             if line not in seen and len(ev) < 4:
                 seen.add(line); ev.append(line)
-    ev = [e if e.count("|") >= 2 else e + " | " + _claim_for(e, ans_txt) for e in ev]
+    _sids = getattr(q, "Source_IDs", None)
+    ev = _tidy_evidence(ev, ans_txt, str(q.Question), list(_sids) if _sids is not None else [])
     return {"ID": q.ID, "answer": ans_txt, "evidence": ev[:10], "seconds": round(time.time() - t0, 1),
             "plan_sheets": plan, "unsupported_numbers": bad,
             **budget.summary(), "steps": len(trace), "trace": trace, "calls_log": budget.log}
 
+
+
+# ------------------------------------------------------------------ lead check: the answer must keep a facts phase's main numbers and verdict
+_NUMTOK = re.compile(r"(?<![\w.:/_-])-?\d[\d,]*\.?\d*(?![\w:/_-])")
+
+
+def _lead_lines(block: str) -> list[str]:
+    return [l.strip() for l in str(block).split("\n") if re.match(r"^[-*]\s*ANSWER[^:]*:", l.strip())]
+
+
+def _lead_nums(lead: str, ctx_text: str = "") -> list[float]:
+    t = re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", lead)
+    seg = re.split(r"(?<=[a-z\)%\u00b2])\. (?=[A-Z])| NO,| YES,", t)[0]
+    seg = re.sub(r"\([^)]*\)", " ", seg)          # parenthetical detail is not required
+    seg = re.sub(r"\b(?:stop|trip|block|relation|way|node|route|id|ids|sequence|class|code|codes|modes?|sheet|page)\s+[\d,.]+", " ", seg, flags=re.I)
+    echoed = {float(m.replace(",", "").rstrip(".")) for m in _NUMTOK.findall(ctx_text) if re.fullmatch(r"-?[\d,]*\.?\d+", m.replace(",", "").rstrip("."))}
+    out = []
+    for m in _NUMTOK.findall(seg):
+        v = m.replace(",", "").rstrip(".")
+        try:
+            f = float(v)
+        except ValueError:
+            continue
+        if f == int(f) and (abs(f) < 13 or 1900 <= abs(f) <= 2100):
+            continue                              # small counts are often written as words; years are context
+        if f in echoed:
+            continue                              # a number the question itself states is not an answer value
+        if f not in out:
+            out.append(f)
+    return out[:3]
+
+
+def _lead_missing(leads: list[str], answer: str, ctx_text: str = "") -> list[str]:
+    a = str(answer)
+    have = []
+    for m in _NUMTOK.findall(a.replace("\u2212", "-")):
+        try:
+            have.append(float(m.replace(",", "").rstrip(".")))
+        except ValueError:
+            pass
+    miss = []
+    for v in _lead_nums(leads[0], ctx_text):
+        if not any(abs(v - h) <= max(0.006, abs(v) * 1e-9) for h in have):
+            miss.append(f"the answer lacks the value {v:,.2f}".rstrip("0").rstrip(".") if v != int(v) else f"the answer lacks the value {int(v):,}")
+    m = re.match(r"^[-*]\s*ANSWER[^:]*:\s*(YES|NO)\b", leads[0])
+    if m:
+        first = re.split(r"[.;\n]", a.strip())[0].lower()
+        yes, no = bool(re.search(r"\byes\b", first)), bool(re.search(r"\bno\b|\bnot\b|n't|\bcannot\b|\bnever\b", first))
+        if (m.group(1) == "NO" and yes and not no) or (m.group(1) == "YES" and no and not yes):
+            miss.append(f"the verdict should be {m.group(1)}")
+    return miss
 
 # ------------------------------------------------------------------ answer check: numbers and dates must be traceable
 _MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",

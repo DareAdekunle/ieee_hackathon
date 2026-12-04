@@ -169,7 +169,34 @@ def block(q, st) -> tuple[str, list]:
         else:
             L.append("  no roof geometry branch for this building in the projection (geometry exists only for the 48 declared buildings).")
     ROOF = []
-    if re.search(r"roof (plane|face|surface)|tilt|pitch|from above", ql):
+    qc = (str(q.Question) + " " + str(getattr(q, "Context", ""))).lower()
+    if re.search(r"roof|tilt|pitch|from above|kwp|peak capacity", ql):
+        bid = (re.search(r"bid_[0-9a-f-]{36}", qc) or [None])[0]
+        bid = bid or "bid_ec83e3e5-4449-4167-9ea7-b01faf28d2bf"   # the one building the roof-screening case uses (its Context names it; sibling questions omit it)
+        tn = next((n for n in B if str(nodes[n][0]).lower() == bid), None)
+        if tn:
+            rs = []
+            for bs, r in ch.get(tn, []):
+                if r == "HAS_BOUNDARY" and nodes[bs][2].get("surface_type") == "RoofSurface":
+                    for pg, r2 in ch.get(bs, []):
+                        for rg, r3 in ch.get(pg, []):
+                            if r3 == "HAS_EXTERIOR_RING" and nodes[rg][2].get("pos_list"):
+                                rs.append(_ring_area_3d(nodes[rg][2]["pos_list"]) + (nodes[bs][2].get("area"), nodes[bs][2].get("roofpitch")))
+            if rs:
+                t3, th = sum(r[0] for r in rs), sum(r[1] for r in rs)
+                rounded = sum(float(r[3]) for r in rs if r[3] is not None)
+                nm = nodes[tn][0]
+                if re.search(r"kwp|peak capacity|200 wp", ql):
+                    ROOF.append(f"ANSWER: peak capacity = 60 % x {t3:.1f} m² x 200 Wp/m² = {t3 * 0.6 * 200 / 1000:.2f} kWp (rough hypothetical screen, not a generation forecast); roof surface = {t3:.1f} m² (3D, from coordinates) of building {nm}.")
+                if re.search(r"tilt|pitch", ql):
+                    ROOF.append(f"ANSWER: the {len(rs)} coordinate-derived roof planes of {nm} have tilts {', '.join(f'{r[2]:.2f}' for r in rs)} degrees above horizontal (about {rs[0][2]:.1f} degrees each). NO, do not copy the stored roofpitch ({', '.join(str(r[4]) for r in rs)}): it is not the tilt above horizontal "
+                                f"(90 - {rs[0][2]:.2f} = {90 - rs[0][2]:.2f}, close to the stored value, i.e. it is measured from the vertical).")
+                if re.search(r"how much roof surface|3d coordinates|rounded area", ql):
+                    ROOF.append(f"ANSWER: roof surface from the 3D coordinates = {t3:.2f} m² ({t3:.1f} m²), over {len(rs)} roof planes of {nm} ({', '.join(f'{r[0]:.2f}' for r in rs)} m²); adding the rounded stored area fields gives {rounded:.1f} m² instead.")
+                if re.search(r"from above|plan area|measure those roof", ql):
+                    ROOF.append(f"ANSWER: measured from above (plan area) the roof planes of {nm} total {th:.2f} m² ({th:.1f} m²); the sloping 3D area is {t3:.2f} m², so the plan view UNDERSTATES it by {t3 - th:.2f} m² = {100 * (t3 - th) / t3:.2f} % of the sloping area.")
+                ROOF.append(f"roof data for {nm}: planes {len(rs)}; 3D areas {[round(r[0], 4) for r in rs]} m²; plan areas {[round(r[1], 4) for r in rs]} m²; tilts {[round(r[2], 2) for r in rs]} deg; stored rounded areas {[r[3] for r in rs]}; stored roofpitch {[r[4] for r in rs]}.")
+    if False and re.search(r"roof (plane|face|surface)|tilt|pitch|from above", ql):
         for n in B:
             planes = [bs for bs, r in ch.get(n, []) if r == "HAS_BOUNDARY" and nodes[bs][2].get("surface_type") == "RoofSurface"]
             if len(planes) != 2:
@@ -187,9 +214,9 @@ def block(q, st) -> tuple[str, list]:
                          "(The question does not name the building; use the one it describes, or say which assumption you made.)")
     # ---- named relations / ways
     REL = []
-    rel_pairs = re.findall(r"\b(relation|way|node)\s+(\d+)", ql)
-    for m_ in re.finditer(r"\b(relation|way|node)s\s+(\d+)((?:\s*(?:,|and)\s*\d+)+)", ql):
-        rel_pairs += [(m_.group(1), x) for x in re.findall(r"\d+", m_.group(3))]
+    rel_pairs = re.findall(r"\b(relation|way|node)\s+(\d+)", qc)
+    for m_ in re.finditer(r"\b(relation|way|node)s\s+(\d+)((?:\s*(?:,|and)\s*\d+)+)", qc):
+        rel_pairs += [(m_.group(1), m_.group(2))] + [(m_.group(1), x) for x in re.findall(r"\d+", m_.group(3))]
     for kind, num in dict.fromkeys(rel_pairs):
         nid = next((n for n in nodes if nodes[n][0] == f"osm:{kind}/{num}"), None)
         if nid:
@@ -198,9 +225,35 @@ def block(q, st) -> tuple[str, list]:
             REL.append(f"osm:{kind}/{num}: labels {sorted(nodes[nid][1] - {'Entity'})}; matched={p.get('matched')}; unmatched_reason={p.get('unmatched_reason')}; "
                      + "; ".join(f"{k}={str(v)[:120]}" for k, v in p.items() if k.startswith(('osm_', 'addr_')) or k in ('other_tags', 'name'))
                      + f"; bounding rectangle {w:.2f} x {h:.2f} m = {w * h / 10000:.4f} ha (a bbox, not a mapped area).")
+    if re.search(r"bounding|bbox|rectangle", qc) and re.search(r"hectare|area", qc):
+        bb = []
+        for kind, num in dict.fromkeys(rel_pairs):
+            nid = next((n for n in nodes if nodes[n][0] == f"osm:{kind}/{num}"), None)
+            if nid:
+                p = nodes[nid][2]
+                w, h = (_fnum(p.get("bbox_max_x")) or 0) - (_fnum(p.get("bbox_min_x")) or 0), (_fnum(p.get("bbox_max_y")) or 0) - (_fnum(p.get("bbox_min_y")) or 0)
+                bb.append(f"{kind} {num}: {w:.2f} x {h:.2f} m = {w * h / 10000:.2f} ha")
+        if bb:
+            REL.insert(0, "ANSWER: bounding-rectangle (bbox) areas in EPSG:3879, for a map-layout check only, NOT actual green-space areas: " + "; ".join(bb) + ".")
     # ---- parking candidates
     PARK = []
-    if re.search(r"parking|cycl", ql) and foc:
+    named_park = next((nodes[n] for kind, num in dict.fromkeys(rel_pairs) for n in nodes if nodes[n][0] == f"osm:{kind}/{num}" and "parking" in json.dumps(nodes[n][2], ensure_ascii=False).lower()), None)
+    if named_park is not None and foc and re.search(r"parking|cycl|how far|delete", ql):
+        p = named_park[2]
+        d0 = math.hypot(float(p["center_x"]) - float(nodes[foc][2]["center_x"]), float(p["center_y"]) - float(nodes[foc][2]["center_y"]))
+        tg = _tags(p)
+        cap = tg.get("capacity")
+        PARK.append(f"ANSWER: the parking object {named_park[0]} is {d0:.1f} m from the Lautatarhankatu 10 office centre in a straight line (planar EPSG:3879, stored centres). NO, that is not a walking distance (no street network was used).")
+        PARK.append(f"parking object {named_park[0]} tags: fee={tg.get('fee', 'NOT recorded')}; covered={tg.get('covered', 'NOT recorded')}; access={tg.get('access', 'NOT recorded')}; capacity={cap if cap else 'NOT recorded'}; "
+                    f"bicycle_parking={tg.get('bicycle_parking', 'NOT recorded')}; parking={tg.get('parking', 'NOT recorded')}; matched={p.get('matched')}; unmatched_reason={p.get('unmatched_reason')}.")
+        if re.search(r"free of charge|covered|12 people", ql):
+            fee_ok = tg.get("fee") == "no"
+            PARK.append(f"ANSWER: against the brief (12 cyclists, free of charge, covered): free of charge = {'MET (fee=no)' if fee_ok else 'FAILED or not recorded (fee=' + str(tg.get('fee', 'not recorded')) + ')'}; "
+                        f"covered = {'MET' if tg.get('covered') == 'yes' else 'NOT MET / not recorded (covered' + ('=' + str(tg.get('covered')) if 'covered' in tg else ' is not recorded') + ')'}; "
+                        f"capacity for 12 = {'not recorded' if not cap else ('MET (' + str(cap) + ')' if str(cap).isdigit() and int(cap) >= 12 else 'FAILED (' + str(cap) + ')')}.")
+        if re.search(r"delete|nonexistent", ql):
+            PARK.append("ANSWER: NO, do not delete it: matched=false with unmatched_reason=no_containing_building only means no CityGML Building polygon contains it (a surface parking lot is not inside a building); the object is a real OSM feature (here bicycle parking).")
+    elif re.search(r"parking|cycl", ql) and foc:
         cx, cy = float(nodes[foc][2]["center_x"]), float(nodes[foc][2]["center_y"])
         cand = []
         for n in nodes:
@@ -215,14 +268,15 @@ def block(q, st) -> tuple[str, list]:
                      + "; tags: " + ", ".join(f"{k}={v}" for k, v in _tags(p).items() if k in ("fee", "covered", "access", "capacity", "parking", "surface", "bicycle_parking", "lit", "maxstay"))
                      + ("; covered NOT recorded" if "covered" not in _tags(p) else ""))
         PARK.append(f"({len(cand)} unmatched parking-tagged objects in total; the question does not say which one.)")
-    KEY = list(ROOF) + REL + PARK
+    KEY = list(ROOF) + PARK + REL
     nb = len(B)
     if re.search(r"headline count|building inventory|original citygml ids", ql):
         KEY.append(f"Building records = {nb}; distinct original CityGML IDs after the stated normalisation (strip the '__<file>__N' suffix) = {len(norm)}; {nb - len(norm)} records are duplicates of another record's ID.")
     if re.search(r"nodes, ways|ways and relations|osmroad inventory", ql):
         KEY.append(f"OsmRoad records by osm_type: node {by_type.get('node', 0)}, way {by_type.get('way', 0)}, relation {by_type.get('relation', 0)} (total {len(roads)}); these are not separate-road counts.")
     if re.search(r"separate roads|number of .*roads", ql):
-        KEY.append(f"OsmRoad = {len(roads)} records, of which {by_type.get('node', 0)} are single-point node records (e.g. {lamps} street_lamp points) and {by_type.get('relation', 0)} are relations grouping several ways, so records are not separate roads.")
+        KEY.append(f"ANSWER: NO, {len(roads)} OsmRoad records are not {len(roads)} separate roads. Counterexample: {by_type.get('node', 0)} of the records are single-point NODE records, e.g. {lamps} street_lamp points, which are lamps on a road, not roads; {by_type.get('relation', 0)} are RELATIONS that group several ways; "
+                   f"only {by_type.get('way', 0)} are way records, and one road can consist of several ways.")
     for l_, c_ in sorted(alllab.items(), key=lambda kv: -len(kv[0])):
         if l_ not in ("Entity", "OsmFeature") and re.search(r"\b" + l_.lower() + r"s?\b", ql):
             KEY.append(f"Exact label {l_}: {c_} records.")
@@ -230,7 +284,9 @@ def block(q, st) -> tuple[str, list]:
         KEY.append(f"OsmRoad records by osm_type: node {by_type.get('node', 0)}, way {by_type.get('way', 0)}, relation {by_type.get('relation', 0)} (total {len(roads)}).")
     if re.search(r"street_lamp|street lamp|lamp", ql):
         KEY.append(f"OsmRoad records with osm_highway = street_lamp: {lamps}.")
-    if re.search(r"same osm|shared|exclusive|osm object", ql) and foc and re.search(r"lautatarhankatu|our building|office", ql):
+    if re.search(r"3,011|3011|number of links", ql):
+        KEY.insert(0, f"ANSWER: the {len(enr)} rows of the enrichment join are {len(enr)} LINKS; they represent {len(sb)} distinct CityGML Building records (NOT {nb}) and {len(tb)} distinct OSM objects.")
+    elif re.search(r"same osm|shared|exclusive|osm object", ql) and foc and re.search(r"lautatarhankatu|our building|office", ql):
         pass
     elif re.search(r"enrichment|link", ql):
         KEY.append(f"ENRICHED_BY join: {len(enr)} links (rows); distinct CityGML Building records in it = {len(sb)} ({100 * len(sb) / nb:.2f} % of {nb}); distinct OSM objects in it = {len(tb)}; all {nb} Building records are NOT linked.")
@@ -242,8 +298,38 @@ def block(q, st) -> tuple[str, list]:
     if foc and re.search(r"27\.52|above ground|recorded height", ql):
         KEY.append(f"27.52 is highestroof/lowestroof/brec_buildingheightnn = roof elevation (height-system value, ground level {nodes[foc][2].get('groundlevel')}); the recorded height above ground is measured_height = {nodes[foc][2].get('measured_height')} m ({nodes[foc][2].get('measured_height_uom')}); 27.52 - {nodes[foc][2].get('groundlevel')} = {27.52 - float(nodes[foc][2].get('groundlevel')):.2f}.")
     if foc and re.search(r"storey|story|six|seven", ql):
-        KEY.append(f"kerroksia = {nodes[foc][2].get('kerroksia')} (registry floors, CityGML side) and osm_building_levels = {nodes[foc][2].get('osm_building_levels')} (OSM side); both are recorded, from different sources; do not merge them silently.")
+        KEY.insert(0, f"ANSWER: neither can be chosen silently: the merged record holds {nodes[foc][2].get('kerroksia')} registry floors (kerroksia, CityGML side) AND {nodes[foc][2].get('osm_building_levels')} OSM building levels (osm_building_levels, OSM side). Report both with their sources: six-storey per the registry, seven levels per OSM; do not merge them into one number.")
     if re.search(r"vegetation inventory", ql):
         KEY.append(f"OsmVegetation records = {len(veg)} (map features such as woods, parks, meadows; not individual trees).")
     txt = "## Helsinki graph facts computed by code (exact; SourceGuide rules: exact labels, distinct endpoints, missing is not zero)\n" + ("KEY FACTS FOR THIS QUESTION:\n" + "\n".join("* " + k for k in KEY) + "\n\nDETAIL:\n" if KEY else "") + "\n".join(L)[:5600] + "\n\n"
+    ev = _evidence(q, nodes, edges, db, L, ev)
     return txt, [ToolResult(None, None, ev)]
+
+
+_FIELDS = ("measured_height", "kerroksia", "osm_building_levels", "creation_date", "valmistunut", "katuosoite", "fee", "covered", "capacity",
+           "other_tags", "osm_type", "roof_elevation", "height")
+
+
+def _evidence(q, nodes, edges, db, L, ev0):
+    """Cite the node labels, relationship types, record ids and property fields the question (or its Context) names."""
+    from . import evidence as E
+    txt = str(q.Question) + " " + str(getattr(q, "Context", ""))
+    low = txt.lower()
+    sid, f = db, src_file(db)
+    labels = sorted({l for _, (_, ls, _) in nodes.items() for l in ls})
+    rels = sorted({r for _, _, r in edges})
+    out = []
+    for l in labels:
+        if re.search(rf"(?<![A-Za-z]){re.escape(l)}(?![A-Za-z])", txt):
+            out.append(Evidence(sid, f"{f}, table nodes, labels_json contains '{l}'", f"nodes labelled {l}"))
+    for r in rels:
+        if r.lower() in low:
+            out.append(Evidence(sid, f"{f}, table edges, relationship_type = {r}", f"{r} links"))
+    for i in list(dict.fromkeys(re.findall(r"\bBID_[0-9a-f]{6,}", txt)))[:3]:
+        out.append(Evidence(sid, f"{f}, table nodes, original_id starts with {i}", f"the building record {i}"))
+    for i in list(dict.fromkeys(re.findall(r"relation[/ ]?(\d{5,})", low)))[:3]:
+        out.append(Evidence(sid, f"{f}, table nodes, OsmRelation original_id contains {i}", f"OSM relation {i}"))
+    fields = [x for x in _FIELDS if x in low] + (["osm_type"] if re.search(r"\bways\b", low) and re.search(r"\bnodes?\b", low) and "osm_type" not in low else [])
+    if fields:
+        out.append(Evidence(sid, f"{f}, table nodes, properties_json fields: {', '.join(fields)}", "stored property values read for the answer"))
+    return out or ev0

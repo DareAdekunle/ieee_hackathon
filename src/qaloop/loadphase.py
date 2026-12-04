@@ -112,6 +112,8 @@ def block(q, st):
         L.append(f"- Rows labelled 2015: {len(r15)} (label{'s' if len(r15) != 1 else ''} {', '.join(r15.ts)}; CSV line {', '.join(f'{int(x):,}' for x in r15.line)}). "
                  f"FIRST label in the file {d.ts.iloc[0]}, LAST label {d.ts.iloc[-1]}: the file covers 2011-2014; the single 2015 row is the closing midnight label of 2014, so it is not a year of 2015 consumption.")
         ev.append(_ev(sid, d, r15.line.min(), r15.line.max(), "the only 2015-labelled row"))
+    if re.search(r"repeated autumn hour|autumn hour", ql):
+        L.insert(0, "- ANSWER: the publisher says the October time-change day has 25 hours but the file keeps 96 measures per day, so the values between 1:00 and 2:00 AGGREGATE the consumption of the two hours into one set of values. NO, you cannot recover two separate observed hour profiles by duplicating the supplied rows: the two hours are already merged, not stored separately.")
     if re.search(r"publisher|the notes|repository|autumn|spring|time[- ]change|no missing|blanket", ql):
         L.append("- Publisher metadata: values are kW of each 15 minutes, kWh = value / 4; each column is one client; clients created after 2011 are recorded as zero; "
                  "time labels follow Portuguese hour but every day has 96 measures (24 x 4); on the March time-change day the values between 1:00 and 2:00 are zero for all points; "
@@ -128,6 +130,12 @@ def block(q, st):
                      f". Clients equal to zero: {sum(1 for v in vals.values() if v == 0)} of {len(cols)}; clients above zero: " +
                      (", ".join(c for c, v in vals.items() if v > 0) or "none") + ".")
             ev.append(_ev(sid, d, r.iloc[0].line, r.iloc[0].line, f"all clients at label {lab}"))
+            if re.search(r"blanket|all points are zero|agree", ql) and vals:
+                named = [c for c in re.findall(r"MT_\d{3}", qt) if c in vals]
+                pos = [c for c in named if vals[c] > 0]
+                L.insert(0, f"- ANSWER: {'NO, not all points are zero' if any(v > 0 for v in vals.values()) else 'YES, all points are zero'} at label {lab}: "
+                            + "; ".join(f"{c} = {_f(vals[c], 4)} kW ({'ABOVE zero, so it does NOT agree with the blanket statement' if vals[c] > 0 else 'zero, consistent with the statement'})" for c in named)
+                            + f". Across all {len(cols)} clients {sum(1 for v in vals.values() if v > 0)} are above zero ({', '.join(c for c, v in vals.items() if v > 0)}), so the blanket statement is not literally true for this label.")
 
     # ---- client x date
     for date in dates:

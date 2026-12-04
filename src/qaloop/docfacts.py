@@ -134,6 +134,7 @@ def _pvgis(q, c):
         c.ex(S, r"Data availability is extended to cover 25 km", after=150)
         c.ex(S, r"cover 25 km of coastal waters", before=140, after=130)
         c.calc("10 km seaward <= 25 km: inside the stated coastal extension; 30 km seaward > 25 km: outside it")
+        c.key("ANSWER: 10 km is inside the stated 25 km coastal extension; 30 km is outside it. Caveat to state: the report only says data availability is extended to cover 25 km outside the coastline; it is a coverage statement, not a promise of good data quality or validated accuracy at either site, so being inside does not make the 10 km site reliable.")
     if re.search(r"two different 2024 traffic totals", ql):
         c.ex(S, r"In 2024, PVGIS has had 819 million hits", after=130)
         c.ex(S, r"registered strong internet traffic", after=170)

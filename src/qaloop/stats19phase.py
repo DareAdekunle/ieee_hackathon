@@ -59,7 +59,7 @@ def _ev(sid, loc, claim):
 
 def _force(ql):
     for k, v in FORCES.items():
-        if k in ql or (k == "metropolitan" and "met police" in ql):
+        if k in ql or (k == "metropolitan" and (re.search(r"\b(?:the met|met (?:police|collisions?|vehicles?|records?|force))\b", ql) is not None)):
             return v
     return None
 
@@ -141,11 +141,11 @@ def block(q, st):
                      f"{_n(len(ped_lnk))} pedestrians linked to the bus/coach vehicle itself (casualty vehicle_reference = the bus vehicle_reference in the same collision_index). Difference {len(ped_all) - len(ped_lnk)}. "
                      f"The slide's 308 equals the collision-level count ({_n(len(ped_all))}), not the vehicle-linked count.")
             ev.append(_ev(ids["K"], f"casualty_class=3 joined on collision_index and vehicle_reference to vehicle_type=11 ({fo[1]})", f"{len(ped_all)} collision-level, {len(ped_lnk)} vehicle-linked"))
-        if re.search(r"passenger", ql) and not re.search(r"per passenger journey", ql):
+        if re.search(r"passenger", ql) and not re.search(r"per passenger (?:journey|trip)", ql):
             L.append(f"- ANSWER: {_n(len(pas))} of the {_n(len(lnk))} casualties linked to {fo[1]} bus/coach vehicle records were passengers (casualty_class 2) = {_f(len(pas) / len(lnk) * 100)} %. "
                      f"The other linked casualties: pedestrians {_n(len(ped_lnk))}, drivers/riders {_n((lnk.casualty_class == '1').sum())}.")
             ev.append(_ev(ids["K"], f"casualty_class=2 linked on collision_index + vehicle_reference to vehicle_type=11 ({fo[1]})", f"{len(pas)} of {len(lnk)}"))
-        if re.search(r"per passenger journey|most dangerous|rank routes", ql):
+        if re.search(r"per passenger (?:journey|trip)|most dangerous|riskiest|rank (?:bus )?(?:routes|lines)", ql):
             L.append("- ANSWER: NO route ranking can be made. The vehicle records give vehicle_type (11 = bus or coach) but no bus route identifier, and the files hold no passenger-journey (exposure) counts, so risk per passenger journey cannot be computed. "
                      "What is missing: a route/operator field on bus vehicle records and passenger-journey denominators by route.")
 

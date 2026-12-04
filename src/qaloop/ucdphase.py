@@ -145,7 +145,7 @@ def block(q, st):
     # HVAC range
     if re.search(r"hvac parameter range|0\.45 to 4|documented range", ql):
         h = d.HVAC_Efficiency
-        L.append(f"- HVAC_Efficiency in the CSV: minimum {h.min():g}, maximum {h.max():g}; rows below 0.45: {_n((h < 0.45).sum())}; rows above 4: {_n((h > 4).sum())}; rows inside 0.45-4: {_n(((h >= 0.45) & (h <= 4)).sum())} of {_n(len(d))}. "
+        L.append(f"- ANSWER: the CSV HVAC_Efficiency has minimum {h.min():g} and maximum {h.max():g} (documented range 0.45 to 4); {_n((h < 0.45).sum())} rows fall below 0.45 and {_n((h > 4).sum())} rows fall above 4 ({_n(((h >= 0.45) & (h <= 4)).sum())} of {_n(len(d))} rows are inside). "
                  f"The workbook states the range '{rd.get('HVAC_Efficiency', ('',))[0]}' in the unit column.")
         ev.append(Evidence(wb, f"{src_file(wb)}, sheet ReadMe, row {rd.get('HVAC_Efficiency', ('', '', 12))[2]}", "documented HVAC range"))
 

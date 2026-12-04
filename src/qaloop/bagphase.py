@@ -148,4 +148,27 @@ def block(q, st) -> tuple[str, list]:
         KEY.append(f"{len(B)} distinct Buildings.")
     txt = ("KEY FACTS FOR THIS QUESTION:\n" + "\n".join("* " + k for k in KEY) + "\n\nDETAIL:\n" if KEY else "")
     txt = "## 3DBAG facts computed by code (exact; decoded coordinates with each page's transform, EPSG:7415)\n" + txt + "\n".join(L) + "\n\n"
+    ev = _evidence(q, d, a_id, b_id, ev)
     return txt, [ToolResult(None, None, ev)]
+
+
+def _evidence(q, d, a_id, b_id, ev0):
+    """Cite the CityObject of each building the question or Context names (page, id, attributes used); page counters only for inventory questions."""
+    ql = (str(q.Question) + " " + str(getattr(q, "Context", ""))).lower()
+    out = []
+    ids = list(dict.fromkeys(re.findall(r"\b05\d{14}\b", ql)))
+    attrs = []
+    if re.search(r"ridge|nok", ql): attrs.append("b3_h_nok (ridge height)")
+    if re.search(r"volume|solid|mesh|lod", ql): attrs.append("Solid geometry LoD 1.2 and 2.2 of the BuildingPart")
+    if re.search(r"roof|panel|tilt|orientation|azimuth|screen|kwp", ql): attrs.append("roof surfaces: semantics b3_hellingshoek, b3_azimut, area")
+    for i in ids:
+        for oid, rec in d["buildings"].items():
+            if oid.split(".")[-1].split("-")[0] == i:
+                out.append(Evidence(rec["sid"], f"{src_file(rec['sid'])}, CityObjects['{oid}']" + (", " + "; ".join(attrs) if attrs else ", attributes"), f"record of building {i}"))
+    if re.search(r"page|inventory|downloaded|numbermatched|how many buildings|count|distinct", ql) or not out:
+        for p in d["pages"]:
+            out.append(Evidence(p["sid"], f"{src_file(p['sid'])}, numberMatched, numberReturned and features array ({p['features']} features)", "page counters and feature list"))
+    if not ids and attrs:
+        for p in d["pages"]:
+            out.append(Evidence(p["sid"], f"{src_file(p['sid'])}, CityObjects of type Building: " + "; ".join(attrs), "values read from every downloaded building"))
+    return out

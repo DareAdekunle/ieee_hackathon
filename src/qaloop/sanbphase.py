@@ -83,6 +83,38 @@ class _Vision:
         return (out or "").strip()
 
 
+def _yellow_cluster(sid: str, around, radius: int = 420):
+    """Frame-construction (yellow) rectangles near `around` = (x, y) of a label, grouped into clusters of neighbouring rectangles.
+    Returns [(n_rectangles, (cx, cy), [areas])] sorted by distance of the cluster centre from the nearest 'CABINS'-style label word when present."""
+    import cv2
+    x, y = around
+    box = (max(0, x - radius), max(0, y - radius), x + radius, y + radius)
+    c = np.asarray(maps.crop(sid, box, pad=0, save=False, scale=1.0).convert("RGB"))
+    hsv = cv2.cvtColor(c, cv2.COLOR_RGB2HSV)
+    m = ((hsv[..., 0] >= 20) & (hsv[..., 0] <= 34) & (hsv[..., 1] >= 45) & (hsv[..., 2] > 150)).astype("uint8")
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(m)
+    comps = [(int(st[i, 4]), box[0] + float(cen[i][0]), box[1] + float(cen[i][1])) for i in range(1, n) if 400 < st[i, 4] < 20000]
+    groups: list[list] = []
+    for comp in comps:                                           # single linkage, 160 px
+        hit = [g for g in groups if any(np.hypot(comp[1] - o[1], comp[2] - o[2]) < 160 for o in g)]
+        merged = [comp] + [o for g in hit for o in g]
+        groups = [g for g in groups if g not in hit] + [merged]
+    return [(len(g), (float(np.mean([o[1] for o in g])), float(np.mean([o[2] for o in g]))), [o[0] for o in g]) for g in groups]
+
+
+def _top_border(sid: str, box, reach: int = 320, dark: int = 110, frac: float = 0.55):
+    """y of the building outline's top border: the nearest row above the label box that is mostly dark ink across the label's width."""
+    x0, y0, x1, y1 = [int(v) for v in box]
+    top = max(0, y0 - reach)
+    g = np.asarray(maps.crop(sid, (x0, top, x1, y0), pad=0, save=False, scale=1.0).convert("L")) < dark
+    rows = g.mean(axis=1)
+    for k in range(len(rows) - 1, -1, -1):
+        if rows[k] >= frac:
+            return top + k
+    return None
+
+
 @lru_cache(maxsize=1)
 def _engine():
     from rapidocr_onnxruntime import RapidOCR
@@ -321,6 +353,8 @@ def block(q, st):
     # 2 ---- places named in the question
     key_text = texts.get("key", "")
     placed = []
+    storeys = []
+    cabins = []
     for lab in _labels(question)[:3]:
         hit = _find(sheets, lab, want_index=bool(need_index) and not re.search(r"fill|storey|story|roof|colou?r", ql),
                     near=[nm for nm in _STREETS if nm.lower() in ql] or None)
@@ -337,6 +371,32 @@ def block(q, st):
             add_ev(sid, rbox, f"index row naming {lab}")
             continue
         placed.append((lab, int(cy), n))
+        if re.search(r"storey|story|stories|floors|two-storey|one-storey", ql):
+            for part in (re.split(r"\s+and\s+|\s*&\s*", lab) if re.search(r"\sand\s|&", lab) else [lab]):
+                try:                               # the storey digit sits just inside the outline's top-left corner; read only that corner
+                    if part == lab:
+                        psid, pbox = sid, box
+                    else:                          # the OCR word of this part that lies closest to where the whole label was found (same sheet)
+                        d_ = _ocr(sid)
+                        w_ = d_[d_.text.map(_norm).str.contains(re.escape(_norm(part)), regex=True)]
+                        if w_.empty:
+                            continue
+                        w_ = w_.assign(dd=((w_.x0 + w_.x1) / 2 - cx) ** 2 + ((w_.y0 + w_.y1) / 2 - cy) ** 2).sort_values("dd")
+                        if w_.iloc[0].dd > 900 ** 2:
+                            continue
+                        psid, pbox = sid, (w_.iloc[0].x0, w_.iloc[0].y0, w_.iloc[0].x1, w_.iloc[0].y1)
+                    bt = _top_border(psid, pbox)
+                    if bt is None:
+                        continue
+                    sbox = (pbox[0] - 40, bt - 6, pbox[0] + 300, bt + 90)
+                    t2 = V.ask(psid, sbox, "The crop is the top-left corner of one building outline on an 1886 fire-insurance map. The storey number is the small digit "
+                                           "(it may be a fraction such as 1½) printed just inside the corner, under the top border. Answer with that number only.",
+                               pad=0, max_tokens=20, scale=4.0)
+                    if t2:
+                        storeys.append((part, t2.strip().split("\n")[0][:6]))
+                        add_ev(psid, sbox, f"storey number printed in the top-left corner of the outline holding {part}")
+                except Exception:
+                    pass
         cbox = (cx - 380, cy - 380, cx + 380, cy + 380)
         key_hint = (f" Key of this map: {key_text[:400]} Roof symbols: {texts.get('roofkey', '')[:200]}") if key_text else ""
         t = V.ask(sid, cbox, f"This crop is from an 1886 fire-insurance map (sheet {n}); OCR matched the label '{lab}' as '{matched}'. "
@@ -345,6 +405,19 @@ def block(q, st):
                              "(list each, count them); STREET NAMES visible. Numbers along the street edge are lot numbers, not storeys. "
                              "Say 'unclear' when you cannot tell.", pad=0, max_tokens=170)
         letters = ""
+        if re.search(r"cabin", ql):
+            try:                                   # count the yellow rectangles of the cluster that stands next to the 'CABINS' label (OCR cannot read the cursive letters)
+                d_ = _ocr(sid)
+                cw = d_[d_.text.map(_norm).str.contains("CABIN", regex=False)]
+                cw = cw.assign(dd=np.hypot((cw.x0 + cw.x1) / 2 - cx, (cw.y0 + cw.y1) / 2 - cy)).sort_values("dd") if len(cw) else cw
+                if len(cw) and cw.iloc[0].dd < 700:
+                    wx, wy = float((cw.iloc[0].x0 + cw.iloc[0].x1) / 2), float((cw.iloc[0].y0 + cw.iloc[0].y1) / 2)
+                    cl = sorted(_yellow_cluster(sid, (cx, cy)), key=lambda g: np.hypot(g[1][0] - wx, g[1][1] - wy))
+                    if cl:
+                        cabins.append((cl[0][0], [g[0] for g in cl[1:]]))
+                        add_ev(sid, (wx - 250, wy - 300, wx + 250, wy + 300), "yellow (frame) rectangles beside the 'Miner's Cabins' label, counted by colour")
+            except Exception:
+                pass
         if re.search(r"cabin|lettered|letters", ql + lab.lower()):
             try:
                 im2 = maps.crop(sid, (cx - 150, cy - 200, cx + 450, cy + 420), pad=0, save=False, scale=2.0).convert("RGB")
@@ -391,6 +464,11 @@ def block(q, st):
             idx_rows.append((name, mr.group(1)))
     if idx_rows:
         supplied = set(sheets)
+        ok_ = [(a, b.lstrip("*")) for a, b in idx_rows if b.lstrip("*") in supplied]
+        no_ = [(a, b.lstrip("*")) for a, b in idx_rows if b.lstrip("*") not in supplied]
+        facts.insert(0, "ANSWER (index): " + "; ".join(f"{a} -> sheet {b}" for a, b in idx_rows) + ". CAN be inspected on the two supplied detail sheets: " +
+                     (", ".join(f"{a} (sheet {b})" for a, b in ok_) or "none") + ". CANNOT be inspected (indexed to a sheet that is not supplied): " +
+                     (", ".join(f"{a} (sheet {b})" for a, b in no_) or "none") + ".")
         facts.append("INDEX: " + "; ".join(f"{a} -> sheet {b.lstrip('*')}{'*' if b.startswith('*') else ''}" for a, b in idx_rows) +
                      f". Detail sheets supplied here: {', '.join(sorted(supplied))}; a place indexed to another sheet cannot be inspected on these two (the original has four sheets).")
     if "foot" in texts and re.search(r"only one side", texts["foot"], re.I):
@@ -428,6 +506,16 @@ def block(q, st):
     if re.search(r"uncolou?red|open space|shortcut|pedestrian|right of way|access", ql):
         facts.append("OPEN SPACE RULE: paper left uncoloured carries no construction class; the map does not say it is public, passable, owned, legally open or unchanged today. "
                      "A 1886 insurance plan cannot support a present-day route: answer No, and say why.")
+    if cabins:
+        n_, others = cabins[0]
+        facts.insert(0, f"ANSWER (count): {n_} Miner's Cabins stand in a column beside the fire-engine house (yellow = frame construction), counted from the colour of the rectangles next to the 'MINER'S CABINS' label"
+                        + (f"; {sum(others)} other separate yellow building(s) nearby carry no cabin letter and are not counted" if others else "") +
+                     ". Each shows '1 X' = one storey with a shingle roof; X is a roof mark, NOT 'closed'.")
+    if storeys:
+        vals = [v for _, v in storeys]
+        facts.insert(0, "ANSWER (storey numbers read from each outline's top-left corner): " + "; ".join(f"{l} = {v}" for l, v in storeys) + ". " +
+                     ("The numbers DIFFER, so the parts are different height classes and must NOT both be labelled with one storey count (1½ means one and a half storeys, not two)."
+                      if len(set(vals)) > 1 else "The numbers agree."))
     if re.search(r"two.storey|storey count|storeys", ql) and re.search(r"stage|theatre|theater|hall", ql):
         facts.append("STOREYS: read the number printed inside EACH outline separately (a part may show a different count); do not merge two parts into one label unless both numbers match; "
                      "say which number belongs to which part, and that a different number means a different height class.")

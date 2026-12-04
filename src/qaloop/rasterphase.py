@@ -22,6 +22,9 @@ def _norm(s):
     return re.sub(r"[^a-z]", "", re.sub(r"^city of ", "", str(s).lower()))
 
 
+_DATA: dict = {}   # structured numbers of the last _facts() per key (read by esaphase)
+
+
 @lru_cache(maxsize=4)
 def _facts(pack_id: str, key: tuple):
     """key = ((source_id, file), ...) of rasters and (boundary source id, file)."""
@@ -33,6 +36,7 @@ def _facts(pack_id: str, key: tuple):
     bnd = gpd.read_file(__import__("citytools.core", fromlist=["src_path"]).src_path(bsrc[0][0]))
     namecol = "shapeName" if "shapeName" in bnd.columns else bnd.columns[0]
     lines, evs, per = [], [Evidence(bsrc[0][0], f"{bsrc[0][1]}, properties.{namecol}")], {}
+    chg, cov = {}, {}
     for sid, fn in rasters:
         feat = next((i for i, n in enumerate(bnd[namecol]) if _norm(n) in _norm(fn)), None)
         if feat is None:
@@ -75,6 +79,8 @@ def _facts(pack_id: str, key: tuple):
                 gain, lose = cells(~t_t(a_) & t_t(b_)), cells(t_t(a_) & ~t_t(b_))
                 t2b = cells(t_t(a_) & (b_ == 50))
                 t_old, t_new = older[1].area_km2.get(10, 0.0), newer[1].area_km2.get(10, 0.0)
+                chg[pi] = dict(t_old=float(t_old), t_new=float(t_new), joint=int(m.sum()), differ=float(cmpr.value), t2b=t2b, gain=gain, lose=lose, old_file=older[3], new_file=newer[3],
+                               old_cells=int(older[1].pixels.get(10, 0)), new_cells=int(newer[1].pixels.get(10, 0)), a=a_.shape)
                 lines.append(f"- {pi}: Tree cover {t_old:.1f} km² ({older[3]}) → {t_new:.1f} km² ({newer[3]}): change {t_new-t_old:+.2f} km² "
                              f"= {(t_new-t_old)/t_old*100:+.2f}% of the older figure. Jointly valid cells {int(m.sum())}; label differs in "
                              f"{cmpr.value:.2f}% of them. Tree→Built-up: {t2b[0]} cells, {t2b[1]:.2f} km². Newly tree-labelled {gain[0]} cells "
@@ -100,10 +106,12 @@ def _facts(pack_id: str, key: tuple):
         if minx < tx0 - 1e-9: direction.append("west")
         if maxx > tx1 + 1e-9: direction.append("east")
         if maxy > ty1 + 1e-9: direction.append("north")
+        cov[bnd[namecol].iloc[feat]] = dict(boundary=float(ga(g)), inside=float(ga(inter)), pct=float(ga(inter) / ga(g) * 100), direction=direction, bounds=(minx, miny, maxx, maxy), tile=(tx0, ty0, tx1, ty1), file=fn)
         lines.append(f"- {bnd[namecol].iloc[feat]}: boundary area {ga(g):.1f} km² (vector, geodesic); inside the {fn} window {ga(inter):.1f} km² "
                      f"= {ga(inter)/ga(g)*100:.2f}% of the boundary. Tile bounds lon {tx0:.1f}..{tx1:.1f}, lat {ty0:.1f}..{ty1:.1f}; boundary extent "
                      f"lon {minx:.3f}..{maxx:.3f}, lat {miny:.3f}..{maxy:.3f}; boundary extends beyond the tile to the: {', '.join(direction) or 'none'}.")
         evs.append(Evidence(sid, f"{fn}, bounds"))
+    _DATA[key] = {"per": per, "chg": chg, "cov": cov}
     return lines, evs
 
 

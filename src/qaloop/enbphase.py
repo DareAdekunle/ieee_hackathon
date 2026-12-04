@@ -72,7 +72,7 @@ def _conditions(q: str) -> dict:
         v = float(m.group(2))
         if v not in out[m.group(1)]:
             out[m.group(1)].append(v)
-    for m in re.finditer(r"\b(X[1-8])\s+(?:goes\s+)?from\s+(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)", q):
+    for m in re.finditer(r"\b(X[1-8])\b[^.?;=]{0,30}?\bfrom\s+(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)", q):
         out[m.group(1)] = [float(m.group(2)), float(m.group(3))]
     for m in re.finditer(r"\b(X[1-8])\s*=\s*(-?\d+(?:\.\d+)?)\s+(?:versus|vs\.?)\s+\1\s*=\s*(-?\d+(?:\.\d+)?)", q):
         out[m.group(1)] = [float(m.group(2)), float(m.group(3))]

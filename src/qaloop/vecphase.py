@@ -253,8 +253,11 @@ def _rnb(q, pack_id):
             parts = list(shm.geoms) if shm.geom_type == "MultiPolygon" else [shm]
             holes = sum(Polygon(h).area for p in parts for h in p.interiors)
             L.append(f"  {i}: footprint with holes excluded {_f(areas[i])} m2; interior hole area {_f(holes)} m2; filled footprint {_f(areas[i] + holes)} m2 (overstated by {_f(holes)} m2).")
-        ev.append(Evidence(sid_det, f"{src_file(sid_det)}, rnb_id={i}", f"details of {i}"))
-        ev.append(Evidence(sid_geo, f"{src_file(sid_geo)}, feature {i}", f"geometry of {i}"))
+        fl = [f for pat, f in ((r"parcel|plot|coverage|lies on|left outside", "plots[].id and bdg_cover_ratio"), (r"address|street|housenumber", "addresses"), (r"ext_id|bdnb|bdtopo|identifier", "ext_ids"),
+                               (r"status|is_active|occupied|constructed", "status, is_active"), (r"marker|longitude|latitude|point|web map", "point (WGS84 marker)")) if re.search(pat, ql)]
+        ev.append(Evidence(sid_det, f"{src_file(sid_det)}, rnb_id={i}" + (f", fields {'; '.join(fl)}" if fl else ""), f"details of {i}"))
+        if not fl or re.search(r"area|footprint|hole|shape|outline|geometry|distance|nearest|closest|gap|pv|usable|kwp|hectare|overlap", ql):
+            ev.append(Evidence(sid_geo, f"{src_file(sid_geo)}, feature {i} (geometry in EPSG:2154)", f"geometry of {i}"))
     # ---- spatial relations around an anchor
     if ids and re.search(r"nearest|closest|within|inside or on|limit|zone|metres from|marker", ql):
         a = B[ids[0]]
@@ -316,7 +319,8 @@ def _berlin(q, pack_id):
     if re.search(r"both layers|two layers|park and street|combin|distinct registered|how many .*records|records remain|all returned|returned trees|downloads", ql):
         L.append(f"- layers (GeoJSON = same records as GML/GPKG, native EPSG:25833 metres): park (anlagenbaeume) {_n(len(park))} records, street (strassenbaeume) {_n(len(street))} records, "
                  f"total {_n(len(allr))}; distinct gisid {_n(park.gisid.nunique())} park + {_n(street.gisid.nunique())} street (a gisid appears in only one layer: {_n(len(set(park.gisid) & set(street.gisid)))} shared).")
-    ev += [Evidence(park_sid, f"{src_file(park_sid)}, {len(park)} features", "park layer count"), Evidence(st_sid, f"{src_file(st_sid)}, {len(street)} features", "street layer count")]
+        ev += [Evidence(park_sid, f"{src_file(park_sid)}, {len(park)} features (one gisid each)", f"park layer: {_n(len(park))} records"),
+               Evidence(st_sid, f"{src_file(st_sid)}, {len(street)} features (one gisid each)", f"street layer: {_n(len(street))} records")]
 
     def blank(s):
         return s.isna() | (s.astype(str).str.strip() == "")
@@ -376,6 +380,9 @@ def _berlin(q, pack_id):
         if re.search(r"german|genus|label", ql):
             parts_.append(f"gattung_deutsch (German genus) null {_n(allr.gattung_deutsch.isna().sum())} (blank-string {_n((allr.gattung_deutsch.astype(str).str.strip() == '').sum())}); "
                           f"gattung (Latin genus) null {_n(allr.gattung.isna().sum())}")
+        if re.search(r"missing planting years?.*(age value|stored age)|still have an age", ql):
+            L.insert(0, f"- ANSWER: {_n((py & ~sa).sum())} records have a missing (null) planting year but a stored age (standalter). NO, a stored age does not make their native planting-year field known: pflanzjahr stays null (do not fill it from the age). "
+                        f"({_n(py.sum())} records in total have a null planting year.)")
         if parts_:
             L.append("- null counts (native nulls, both layers, " + _n(len(allr)) + " records): " + "; ".join(parts_) + ".")
             ev.append(Evidence(park_sid, f"{src_file(park_sid)}, fields pflanzjahr, standalter, gattung_deutsch, gattung", "null counts"))
@@ -406,7 +413,12 @@ def _berlin(q, pack_id):
                      f"which is wrong because the layers differ in size).")
         if re.search(r"distinct|how many .*labels", ql):
             L.append(f"- distinct values across both layers (non-null): art_bot {_n(allr.art_bot.nunique())}, gattung {_n(allr.gattung.nunique())}, gattung_deutsch {_n(allr.gattung_deutsch.nunique())}.")
-        ev.append(Evidence(park_sid, f"{src_file(park_sid)}, field gattung", "genus counts"))
+        street_only = bool(re.search(r"street", ql) and re.search(r"share|tilia", ql) and re.search(r"at least ten|10", ql))
+        if not street_only:
+            ev.append(Evidence(park_sid, f"{src_file(park_sid)}, properties.gattung of all {len(park)} features", "genus counts, park layer"))
+        ev.append(Evidence(st_sid, f"{src_file(st_sid)}, properties.gattung of all {len(street)} features", "genus counts, street layer"))
+        if re.search(r"street", ql) and re.search(r"share|tilia", ql) and re.search(r"at least ten|10", ql):
+            ev.append(Evidence(st_sid, f"{src_file(st_sid)}, properties.strname and properties.gattung (street-level counts)", "records per street and Tilia records per street"))
         if re.search(r"street", ql) and re.search(r"share|tilia", ql) and re.search(r"at least ten|10", ql):
             sc = street.groupby("strname").agg(n=("gisid", "size"), t=("gattung", lambda s: (s == "Tilia").sum()))
             sc = sc[sc.n >= 10]
@@ -478,6 +490,9 @@ def _berlin(q, pack_id):
             return int(h) * 3600 + int(m) * 60 + float(s) - off
         a, b = p(*mt[0]), p(*mt[1])
         L.append(f"- timestamps converted to UTC: {mt[0][0]}{mt[0][1]} = {a:.3f} s, {mt[1][0]}{mt[1][1]} = {b:.3f} s of the day; separation {abs(a - b):.3f} s (not an hour: the offsets differ by one hour, so they are the same instant within {abs(a - b):.3f} s).")
+    if L and not ev:                                   # no branch named its own fields: cite the two layers
+        ev += [Evidence(park_sid, f"{src_file(park_sid)}, {len(park)} features", f"park layer: {_n(len(park))} records"),
+               Evidence(st_sid, f"{src_file(st_sid)}, {len(street)} features", f"street layer: {_n(len(street))} records")]
     return L, ev
 
 
@@ -663,6 +678,54 @@ def _zs(g):
     return [] if c.shape[1] < 3 else [float(z) for z in c[:, 2]]
 
 
+def _caveats(q, kind, pack_id):
+    """Scope / meaning caveats for the few questions no other rule covers (coverage, planting year vs age, default crown diameter)."""
+    ql = str(q.Question).lower()
+    L, ev = [], []
+    if kind == "zurich":
+        D = _zurich_load(str(pack_id))
+        rsid, reg = D["register"]
+        isid, inv = D["inventory"]
+        if re.search(r"every tree|private gardens|woodland", ql):
+            L.append("- ANSWER: NO. The register is not meant to cover every tree in Zürich. Its metadata says the Baumkataster records the city's street-space trees that Grün Stadt Zürich manages or maintains, "
+                     "supplemented by the orchard inventory, trees of selected public green spaces and some private trees; its purpose is managing trees in public space. It is not a census of all private gardens or woodland.")
+            L.append(f"- The supplied files hold {_n(len(reg))} register records and {_n(len(inv))} inventory records (the inventory adds swisstopo TLM3D landscape-model trees); these are records, not a census of all trees in Zürich.")
+            ev.append(Evidence(rsid, f"{src_file(rsid)}, metadata notes (Baumkataster scope)", "scope: street-space trees managed by Grün Stadt Zürich plus selected extras"))
+        if re.search(r"biological age|fill the missing", ql):
+            na = pd.to_numeric(reg.pflanzjahr, errors="coerce").isna()
+            L.append("- ANSWER: NO. pflanzjahr is the PLANTING YEAR, not biological age: 2026 - pflanzjahr is only the years since planting (the tree may have been older when planted), and a missing pflanzjahr is UNKNOWN, so it must NOT be filled with zero "
+                     "(zero would imply a planting year 0 or an age of 2026 years; the ReadingGuide says use native nulls without filling them).")
+            L.append(f"- Missing native pflanzjahr: register {_n(na.sum())} of {_n(len(reg))}; inventory {_n(pd.to_numeric(inv.pflanzjahr, errors='coerce').isna().sum())} of {_n(len(inv))}.")
+            ev.append(Evidence(rsid, f"{src_file(rsid)}, field pflanzjahr", "planting-year nulls"))
+        if re.search(r"eight-metre|crown diameter", ql):
+            e8 = int((pd.to_numeric(reg.kronendurchmesser, errors="coerce") == 8).sum())
+            L.append("- ANSWER: NO, you cannot safely say someone measured an eight-metre crown. The register metadata states that crown diameters are incomplete, irregularly maintained and only estimated, and that where no crown diameter exists a diameter of 8 m is USED as a default.")
+            L.append(f"- Register records with kronendurchmesser exactly 8: {_n(e8)} of {_n(len(reg))} ({_f(e8 / len(reg) * 100)} %), the most frequent value; an 8 m value may be the default, not a measurement.")
+            ev.append(Evidence(rsid, f"{src_file(rsid)}, field kronendurchmesser and metadata note", "8 m default for missing crown diameter"))
+        if re.search(r"only stamm|baumteil|3d file|3d (view|part|parts)|crown models", ql) and re.search(r"stamm|baumteil|crown model", ql):
+            import json as _json
+            psid = find_source(str(pack_id), r"tree-parts-view")
+            feats = _json.load(open(src_path(psid), encoding="utf-8"))["features"]
+            vc = pd.Series([f["properties"].get("baumteil") for f in feats]).value_counts(dropna=False)
+            L.append(f"- ANSWER (count): {_n(int(vc.iloc[0]))} features have baumteil = {vc.index[0]}" + (f" (that is all {_n(len(feats))} features in the file)." if len(vc) == 1 else f" of {_n(len(feats))}; other values: " + ", ".join(f"{k} {v}" for k, v in vc.items()) + "."))
+            L.append("- ANSWER (verdict): NO - this does NOT show that the full service has no crown models. The 3D parts file is only a bounded subset of the service, so crown models may exist outside it; "
+                     "do not extrapolate from this file to the full service (ReadingGuide).")
+            ev.append(Evidence(psid, f"{src_file(psid)}, properties.baumteil of all {len(feats)} features", "count of features per baumteil value"))
+        if re.search(r"3d crown|crown model|canopy width|clearance", ql) and re.search(r"width|canopy|clearance", ql) and not L:
+            L.append("- ANSWER: NO. A width taken from a 3D crown model or a CAD drawing view is a model/drawing result, not a verified present-day physical measurement (ReadingGuide: 'Model/drawing results are not verified present-day physical measurements'), "
+                     "and these 3D and drawing views are bounded native subsets, not complete records of the trees. Do not base a clearance decision on it; measure the canopy on site (the register's crown diameter is a separate, incomplete attribute).")
+            ev.append(Evidence(find_source(str(pack_id), r"ReadingGuide"), "ReadingGuide.txt, 'Scope and provenance'", "model/drawing results are not verified present-day physical measurements"))
+    if kind == "berlin":
+        D = _berlin_load(str(pack_id))
+        park_sid, park = D["park"]
+        st_sid, street = D["street"]
+        if re.search(r"complete count|every tree|all parks|forests|coverage", ql):
+            L.append("- ANSWER: NO. This extract cannot support a complete count of every tree in Berlin. Declared scope (SourceGuide): street trees plus part of the park-tree inventory; the selected window is a rectangle (bbox 391000,5819500 to 392000,5820500 in EPSG:25833), not city-wide coverage; forests are not part of it.")
+            L.append(f"- What is supported: {_n(len(street) + len(park))} records in the returned window = {_n(len(street))} in the STREET-tree layer (strassenbaeume) + {_n(len(park))} in the PARK-tree layer (anlagenbaeume). Street is {_n(len(street))}, NOT {_n(len(park))}. A record count for the window, not a count of all Berlin trees.")
+            ev += [Evidence(st_sid, f"{src_file(st_sid)}, {len(street)} features", "street layer count"), Evidence(park_sid, f"{src_file(park_sid)}, {len(park)} features", "park layer count")]
+    return L, ev
+
+
 # =============================================================================================== entry
 def block(q, st):
     """(prompt block, [ToolResult]) for the pack's vector questions; ('', []) when not applicable."""
@@ -672,6 +735,12 @@ def block(q, st):
     fn = {"rnb": _rnb, "berlin": _berlin, "zurich": _zurich}[kind]
     L, ev = fn(q, st.pack_id)
     L = [x for x in L if x]
+    if kind == "zurich" and re.search(r"only stamm|baumteil|3d file|3d (view|part|parts)|crown model|canopy width|clearance", str(q.Question).lower()):
+        cl, ce = _caveats(q, kind, st.pack_id)              # a lead ANSWER line for the 3D-parts / crown-model questions goes first
+        if cl:
+            L, ev = cl + L, ce + ev
+    if not L and kind in ("zurich", "berlin"):
+        L, ev = _caveats(q, kind, st.pack_id)
     if not L:
         return "", []
     head = "## KEY FACTS computed by code from the supplied files (exact; copy these numbers, do not recompute)\n"

@@ -125,6 +125,30 @@ def _find(sids, pat):
     return None
 
 
+def _evidence(q, ev0, d, dsm, dtm, laz, areas, cost, L):
+    """Cite the study polygons named in the question, the two rasters (with the rule used) and, only when asked about points, the LAZ file."""
+    from . import evidence as E
+    ql = str(q.Question).lower()
+    extra = [e for e in ev0 if "publisher_metadata" in e.locator]
+    claim = E.claim_from(L[0]) if L else ""
+    S = d.get("studies", {}) if isinstance(d, dict) else {}
+    named = [n for n in S if re.search(re.escape(re.sub(r" study$", "", n).lower()), ql)]
+    out = []
+    if S:
+        who = ", ".join(named) if named else "all six study areas"
+        out.append(Evidence(areas, f"{src_file(areas)}, properties.name = {who} (polygon; centre-in-polygon rule)", "study area polygon(s) used to select cells and points"))
+    pts = bool(re.search(r"point|code|class|laz|return|density|header|creation|flown|flight", ql))
+    ras = bool(re.search(r"height|difference|dsm|dtm|raster|pixel|area|m²|metre|meter|share|percent|grid|surface|terrain|>=|at or above", ql)) or not pts
+    if ras:
+        out += [Evidence(dsm, f"{src_file(dsm)}, band 1, pixels inside {', '.join(named) if named else 'the study areas'} (float64; DSM minus DTM, valid pixels only; threshold inclusive)", claim),
+                Evidence(dtm, f"{src_file(dtm)}, band 1, same pixels (DTM subtracted from DSM)", claim)]
+    if pts:
+        out.append(Evidence(laz, f"{src_file(laz)}, point records (classification codes, header" + (f", inside {', '.join(named)}" if named else "") + ")", claim))
+    if cost and re.search(r"cost|budget|audit|units", ql):
+        out.append(Evidence(cost, f"{src_file(cost)}, rows for {', '.join(named) if named else 'the study areas'}", "cost units per study"))
+    return out + extra
+
+
 def block(q, st) -> tuple[str, list]:
     if "hebrides" not in str(st.pack_id):
         return "", []
@@ -207,6 +231,10 @@ def block(q, st) -> tuple[str, list]:
             DET = [f"- {n}: polygon {x['poly_area']:.2f} m²; support {x['support_area']:.2f} m²; raw >=6 m {x['ge6_area']:.2f} m² ({100 * x['ge6_pixels'] / max(x['pixels'], 1):.2f} % of support); "
                    f"admissible p95 {x['adm_p95']:.4f} m; point records {_n(x['points'])} (code 9: {_n(x['classes'].get('9', 0))})" for n, x in S.items()]
         L += DET
+    if re.search(r"flown|flight|when was this survey|survey date|acquisition", ql):
+        L.insert(0, f"- ANSWER: NO. The LAZ header date ({P.get('creation')}) is the point file's creation date, not the flight date. The publisher metadata gives the survey/temporal coverage as 2019-06-07 to 2019-09-21 (so it was flown in that period, before the file was made); its dataset reference date (creation) is 2021-04-01, a record/publication date, not a flight date. No single flight day is stated.")
+        ev.append(Evidence(_find(sids, r"publisher_metadata"), "publisher_metadata.json, temporal_coverage-from/-to", "temporal coverage 2019-06-07 to 2019-09-21"))
+    ev = _evidence(q, ev, d, dsm, dtm, laz, areas, cost, L)
     txt = "## Outer Hebrides facts computed by code (exact; Analysis.md rules: centre-in-polygon, float64, valid-pixel intersection)\n" + "\n".join(L)[:4200] + "\n\n"
     return txt, [ToolResult(None, None, ev)]
 

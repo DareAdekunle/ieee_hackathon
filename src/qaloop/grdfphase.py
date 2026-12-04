@@ -81,7 +81,7 @@ def block(q, st):
         L.append(f"- ANSWER: July 2026 (version {r.version}): corrected {_n(cor)} - raw {_n(raw)} = {_n(cor - raw)} GWh; the separately published correction_climatique_grdf is {_n(pub)} GWh; mismatch {_n(abs(cor - raw - pub))} GWh "
                  f"(the two differ; no reason is assumed).")
         ev.append(_ev(ids["M"], f"row mois_annee=2026-07-01, line {r._line}", f"raw {raw:.0f}, corrected {cor:.0f}, correction {pub:.0f}"))
-    if re.search(r"reference climate|change the reference|1991", ql):
+    if re.search(r"reference climate|climate reference|change the reference|1991", ql):
         L.append("- ANSWER: YES. From January 2024 the climate correction uses the new climate reference updated by Météo France for the period 1991-2020 (catalogue description: 'A partir de janvier 2024, le calcul de la correction climatique s'appuie sur la nouvelle référence climatique, mise à jour par Météo France pour la période 1991-2020'). "
                  "It matters in a before-and-after comparison because corrected values and corrections before and after January 2024 are computed against different reference climates, so a change across 2023/2024 can partly reflect the new reference, not consumption.")
         ev.append(_ev(ids["meta"], "metas.default.description", "from January 2024 the correction uses the Météo France 1991-2020 reference"))

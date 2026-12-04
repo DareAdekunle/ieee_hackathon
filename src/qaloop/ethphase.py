@@ -123,7 +123,7 @@ def block(q, st):
         gap = r["purch"] - r["sold"]
         L.insert(0, f"- ANSWER: in {years[0]} {_f(gap / 1e6)} GWh of purchased energy was not sold, which is {_f(gap / r['purch'] * 100)} % of the energy purchased.")
         L.append(f"- {years[0]}: purchased {_f(r['purch'] / 1e6)} GWh - sold {_f(r['sold'] / 1e6)} GWh = {_f(gap / 1e6)} GWh not sold = {_f(gap / r['purch'] * 100)} % of purchased; the reported loss cell shows {_f(r['loss'] * 100)} %.")
-    if re.search(r"100\s*[×x]\s*\(purchased", ql) and years:
+    if re.search(r"100\s*[×x*]\s*\(purchased", ql) and years:
         r = R[years[0]]
         calc = 100 * (r["purch"] - r["sold"]) / r["purch"]
         L.append(f"- {years[0]}: published loss (cell {r['loss_cell']}) stored {r['loss']!r} = {_f(r['loss'] * 100)} %; recomputed 100 x (purchased - sold) / purchased = {_f(calc)} %; difference {_f(calc - r['loss'] * 100, 4)} percentage points; they {'agree' if _f(calc) == _f(r['loss'] * 100) else 'DIFFER at two decimals'} (retain the source figure {_f(r['loss'] * 100)} %).")
