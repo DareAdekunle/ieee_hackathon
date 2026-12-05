@@ -124,6 +124,7 @@ def _pvgis(q, c):
     if re.search(r"default horizon calculation", ql):
         c.ex(S, r"Currently, PVGIS uses the Digital Elevation Model", after=520)
     if re.search(r"nsrdb remains", ql):
+        c.key("ANSWER: NO. NSRDB was REMOVED from PVGIS 5.3 (Table 2: 'NREL NSRDB removed'; PVGIS 5.3 is in use since September 2024); it was an out-dated dataset. Do not say SARAH-3 replaced NSRDB: SARAH-3 replaces SARAH-2 as the satellite dataset.")
         c.ex(S, r"The out-dated NSRDB dataset", after=160)
         c.ex(S, r"Likewise the JRC-ERA-Interim", after=100)
         c.ex(S, r"NREL NSRDB removed", before=60, after=30)
@@ -136,6 +137,7 @@ def _pvgis(q, c):
         c.calc("10 km seaward <= 25 km: inside the stated coastal extension; 30 km seaward > 25 km: outside it")
         c.key("ANSWER: 10 km is inside the stated 25 km coastal extension; 30 km is outside it. Caveat to state: the report only says data availability is extended to cover 25 km outside the coastline; it is a coverage statement, not a promise of good data quality or validated accuracy at either site, so being inside does not make the 10 km site reliable.")
     if re.search(r"two different 2024 traffic totals", ql):
+        c.key("ANSWER: Internet Access section (3.1): 819 million hits (total requests) and 7.4 million unique visitors in 2024. Summary and Conclusions (section 6): 963 million hits and 6 million unique visitors 'up to December 2024'. NO, the PDF does not settle which pair is correct: it never reconciles them (the 6 million equals the 2023 visitor figure quoted in section 3.1; the executive summary repeats 'more than 7.4 million users and over 800 million hits', matching section 3.1, but that is not an explanation).")
         c.ex(S, r"In 2024, PVGIS has had 819 million hits", after=130)
         c.ex(S, r"registered strong internet traffic", after=170)
     if re.search(r"nobody can use 5\.2\.1", ql):
@@ -185,6 +187,7 @@ def _wb(q, c):
         c.ex(S, r"The analysis shows that curfews lead to large reductions", after=420)
         c.ex(S, r"fewer cars were on the road, these benefits", after=200)
     if re.search(r"46% in one place and 45\.7%", ql):
+        c.key("ANSWER: 0.3 percentage points (46 - 45.7). NOT necessarily a contradiction: 45.7 percent rounds to 46 percent, and both statements are about the share of Kenya's fatalities in the eight (of 47) highest-crash counties; the source does not call them different measures.")
         c.ex(S, r"45\.7 percent of fatalities in Kenya", after=110)
         c.ex(S, r"representing 46 percent of fatalities across Kenya", before=130, after=10)
         c.calc(f"46 - 45.7 = {_f(46 - 45.7, 1)} percentage points")
@@ -206,6 +209,7 @@ def _wb(q, c):
             c.calc(f"crowdsourced side: of {t[0]:,} transport-related tweets, {t[1]:,} were crash reports representing {t[2]:,} unique crashes (sentence split over pages 8-9)")
         c.key("ANSWER: NO, do not write 45,000 distinct crashes - it would be misleading: 15,000 are digitised paper police reports (Nairobi, injury and fatal crashes) and 30,000 are unique crashes from tweets; the source does not say the two sets are separate (non-overlapping), so simply adding them gives at most an upper bound, not a distinct count (the same crash may appear in both).")
     if re.search(r"35% of matatu stops", ql):
+        c.key("ANSWER: the slide should say '35% of DEATHS occurred within 20 metres of a matatu (minibus) stop' - not that 35% of stops caused a fatal crash. The distance is 20 metres. It does NOT show causation: it is a proximity (location) statistic from the risk mapping, and says nothing about whether the stops caused the crashes.")
         c.ex(S, r"35% of deaths are within 20 meters of a matatu", before=60, after=60)
     if re.search(r"125 of its 255 firms", ql):
         c.ex(S, r"introduced a monitoring device for 255 firms", after=300)
@@ -256,6 +260,7 @@ def _kenya(q, c):
         pass
     if re.search(r"within one hour and people outside two hours", ql):
         c.ex(S, r"41\.6 million people or 87\.4%", before=60, after=330)
+        c.key("ANSWER: within one hour (pragmatic scenario) 41.6 million people = 87.4 %; outside two hours 3.2 million people = 6.7 %. NOT complementary: 87.4 + 6.7 = 94.1 %, so the other 5.9 % of the population live between one and two hours of an urban centre.")
         c.calc(f"within 1 hour 87.4 % and beyond 2 hours 6.7 %: 87.4 + 6.7 = {_f(87.4 + 6.7, 1)} %, so {_f(100 - 87.4 - 6.7, 1)} % of the population is between 1 and 2 hours (not complementary); outside 1 hour = {_f(100 - 87.4, 1)} %")
     if re.search(r"scenario-7 one-hour access share is below 30%", ql):
         _q = [cn for cn in ("Garissa", "Wajir", "Mandera") if _county_row(cn)[1][6][2] < 30]
