@@ -243,7 +243,8 @@ def block(q, st) -> tuple[str, list]:
         d0 = math.hypot(float(p["center_x"]) - float(nodes[foc][2]["center_x"]), float(p["center_y"]) - float(nodes[foc][2]["center_y"]))
         tg = _tags(p)
         cap = tg.get("capacity")
-        PARK.append(f"ANSWER: the parking object {named_park[0]} is {d0:.1f} m from the Lautatarhankatu 10 office centre in a straight line (planar EPSG:3879, stored centres). NO, that is not a walking distance (no street network was used).")
+        if not re.search(r"delete|nonexistent", ql) or re.search(r"how far|distance", ql):
+            PARK.append(f"ANSWER: the parking object {named_park[0]} is {d0:.1f} m from the Lautatarhankatu 10 office centre in a straight line (planar EPSG:3879, stored centres). NO, that is not a walking distance (no street network was used).")
         PARK.append(f"parking object {named_park[0]} tags: fee={tg.get('fee', 'NOT recorded')}; covered={tg.get('covered', 'NOT recorded')}; access={tg.get('access', 'NOT recorded')}; capacity={cap if cap else 'NOT recorded'}; "
                     f"bicycle_parking={tg.get('bicycle_parking', 'NOT recorded')}; parking={tg.get('parking', 'NOT recorded')}; matched={p.get('matched')}; unmatched_reason={p.get('unmatched_reason')}.")
         if re.search(r"free of charge|covered|12 people", ql):
@@ -252,7 +253,7 @@ def block(q, st) -> tuple[str, list]:
                         f"covered = {'MET' if tg.get('covered') == 'yes' else 'NOT MET / not recorded (covered' + ('=' + str(tg.get('covered')) if 'covered' in tg else ' is not recorded') + ')'}; "
                         f"capacity for 12 = {'not recorded' if not cap else ('MET (' + str(cap) + ')' if str(cap).isdigit() and int(cap) >= 12 else 'FAILED (' + str(cap) + ')')}.")
         if re.search(r"delete|nonexistent", ql):
-            PARK.append("ANSWER: NO, do not delete it: matched=false with unmatched_reason=no_containing_building only means no CityGML Building polygon contains it (a surface parking lot is not inside a building); the object is a real OSM feature (here bicycle parking).")
+            PARK.insert(0, f"ANSWER: NO, do not delete it: matched=false with unmatched_reason=no_containing_building only means no CityGML Building polygon contains it (a surface parking lot is not inside a building). It is a real OSM feature (bicycle parking, capacity {cap if cap else 'not recorded'}), mapped {d0:.1f} m from the office centre; it is not located at the office address.")
     elif re.search(r"parking|cycl", ql) and foc:
         cx, cy = float(nodes[foc][2]["center_x"]), float(nodes[foc][2]["center_y"])
         cand = []

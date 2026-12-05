@@ -169,6 +169,7 @@ def block(q, st) -> tuple[str, list]:
     L.append(f"- grid: 0.25 m cells, one pixel = {px} m²; jointly valid DSM/DTM pixels in the tile: {_n(d['valid_pairs'])}; "
              f"pixels with DSM-DTM < 0: {_n(d['negative_pairs'])} ({100 * d['negative_pairs'] / d['valid_pairs']:.2f} % of valid pairs; kept, not set to zero).")
     P = d["points"]
+    focus = False
     L.append(f"- POINT RECORDS (LAZ, not map features) with classification code 21: {_n(P['classes'].get('21', P['classes'].get(21, 0)))} of {_n(P['total'])} total; code 21 has no stated meaning in the packet.")
     L.append(f"- LAZ: header declares {_n(P['header_count'])} point records; header CRS: {P['header_crs'] or 'none embedded'}; "
              f"max Z {P['z_max']:.2f} m, min Z {P['z_min']:.2f} m; header creation date {P.get('creation')}; classes {P['classes']}; "
@@ -195,14 +196,51 @@ def block(q, st) -> tuple[str, list]:
             if s.get("hole_area"):
                 DET.append(f"- excluded hole: geometric area {s['hole_area']:.2f} m²; centre-selected pixels inside the hole {_n(s['hole_pixels'])} = {s['hole_support_area']:.2f} m²; "
                          f"raw >=6 m area inside the hole {s['hole_ge6_area']:.2f} m² (= how much filling the hole would add to / overstate the >=6 m result)")
+            if s.get("hole_area") and re.search(r"\bhole\b", ql) and re.search(r"6 ?m|>= ?6|height", ql):
+                L.insert(0, f"- ANSWER: {s['ge6_area']:.2f} m² of raw DSM-DTM >= 6 m inside {n} with the hole respected (only pixels whose centres are inside the polygon and outside the hole). "
+                            f"The part of the hole that is >= 6 m ({s['hole_ge6_area']:.2f} m²) is NOT included in that figure.")
+            if re.search(r"p95|95th", ql) and re.search(r"code.?2", ql) and re.search(r"raster|admissible|height diff|dsm|surface", ql) and s.get("z2_p95") is not None:
+                focus = True
+                L.insert(0, f"- ANSWER: {n}: 95th percentile of the code-2 POINT Z = {s['z2_p95']:.2f} m (a point elevation above the datum); the admissible raster DSM-DTM p95 = {s['adm_p95']:.2f} m (a surface-minus-terrain height). "
+                            "NO, they are NOT the same measure: one is a point elevation above the datum, the other a raster surface-minus-terrain height difference.")
+            elif len(named) == 1 and re.search(r"code.?2|code.?9", ql) and re.search(r"how many|count|records", ql):
+                _cd = "2" if re.search(r"code.?2", ql) else "9"
+                _cn = s["classes"].get(_cd, 0)
+                _extra = (f" The 95th percentile of the Z values of those code-2 records is {s['z2_p95']:.2f} m (point elevation above the datum)." if _cd == "2" and re.search(r"p95|95th", ql) and s.get("z2_p95") is not None else "")
+                L.insert(0, f"- ANSWER: {n} selects {_n(_cn)} code-{_cd} point records (that is {100 * _cn / max(s['points'], 1):.2f} % of its {_n(s['points'])} selected point records; the {_n(s['points'])} is ALL classes, not the code-{_cd} count)." + _extra)
             pt_line = f"- POINT records inside: {_n(s['points'])}; code 2: {_n(c2)} = {100 * c2 / max(s['points'], 1):.2f} %; code 9: {_n(s['classes'].get('9', 0))}; code-2 point Z p95 (metres above the datum, a different quantity from the DSM-DTM height): {s['z2_p95']:.4f} m"
             if re.search(r"point|code|record|lidar|laz", ql) and not re.search(r"pixel|raster|height diff", ql):
                 DET.insert(hdr_i + 1, pt_line)
-            else:
+            elif re.search(r"point|code|record|lidar|laz|density|ppm|class|return|cloud|\bz\b|elevation", ql):
                 DET.append(pt_line)
         if re.search(r"which of the six|highest share|rank", ql):
             rk = sorted(S.items(), key=lambda kv: -kv[1]["ge6_pixels"] / max(kv[1]["pixels"], 1))
             L.append("- ranking by raw >=6 m share: " + "; ".join(f"{n} {100 * s['ge6_pixels'] / s['pixels']:.2f} % ({s['ge6_area']:.2f} m²)" for n, s in rk))
+            focus = True
+            _t, _ts = rk[0]
+            L.insert(0, f"- ANSWER: HIGHEST share of raw differences >= 6 m = {_t}: {100 * _ts['ge6_pixels'] / _ts['pixels']:.2f} % of its selected support, qualifying area {_ts['ge6_area']:.2f} m². "
+                        f"Ranking from highest to lowest: " + "; ".join(f"{n_} {100 * s_['ge6_pixels'] / s_['pixels']:.2f} %" for n_, s_ in rk) + ".")
+        if len(named) == 2 and re.search(r"\bwhich\b|\bmore\b|\bhigher\b|\blarger\b", ql):
+            a_, b_ = named
+            Sa, Sb = S[a_], S[b_]
+            cmp_ = []
+
+            def _w(lbl, va, vb, fmt, unit):
+                hi = a_ if va >= vb else b_
+                lo = b_ if hi == a_ else a_
+                cmp_.append(f"{lbl} = {hi} ({fmt(max(va, vb))} {unit}); the other, {lo}, has {fmt(min(va, vb))} {unit}")
+            if re.search(r"p95|95th", ql) and Sa.get("adm_p95") is not None:
+                _w("higher admissible p95", Sa["adm_p95"], Sb["adm_p95"], lambda v: f"{v:.2f}", "m")
+            if re.search(r">= ?6|6 ?m|at least 6", ql) and re.search(r"area|larger|raw", ql):
+                _w("larger raw >=6 m area", Sa["ge6_area"], Sb["ge6_area"], lambda v: f"{v:.2f}", "m²")
+            for code in ("9", "2"):
+                if re.search(rf"code.?{code}\b", ql):
+                    _w(f"more code-{code} point records", Sa["classes"].get(code, 0), Sb["classes"].get(code, 0), lambda v: f"{int(v):,}", "records")
+            if cmp_:
+                focus = True
+                for c_ in reversed(cmp_):
+                    L.insert(0, f"- ANSWER ({c_.split(' = ')[0]}): " + c_.split(" = ", 1)[1] + ".")
+                L.insert(len(cmp_), "- NOTE: the two metrics can have different winners; report each with its own values.")
         if len(named) >= 2 or re.search(r"union|either|double|both", ql):
             for k, v in d["pairs"].items():
                 a, b = k.split("|")
@@ -235,6 +273,8 @@ def block(q, st) -> tuple[str, list]:
         L.insert(0, f"- ANSWER: NO. The LAZ header date ({P.get('creation')}) is the point file's creation date, not the flight date. The publisher metadata gives the survey/temporal coverage as 2019-06-07 to 2019-09-21 (so it was flown in that period, before the file was made); its dataset reference date (creation) is 2021-04-01, a record/publication date, not a flight date. No single flight day is stated.")
         ev.append(Evidence(_find(sids, r"publisher_metadata"), "publisher_metadata.json, temporal_coverage-from/-to", "temporal coverage 2019-06-07 to 2019-09-21"))
     ev = _evidence(q, ev, d, dsm, dtm, laz, areas, cost, L)
+    if focus:                                   # a comparison / rank / point-Z question: the leads carry every number; the long tile-wide block only distracts the 2B model
+        L = [ln for ln in L if ln.startswith("- ANSWER") or ln.startswith("- NOTE")]
     txt = "## Outer Hebrides facts computed by code (exact; Analysis.md rules: centre-in-polygon, float64, valid-pixel intersection)\n" + "\n".join(L)[:4200] + "\n\n"
     return txt, [ToolResult(None, None, ev)]
 
