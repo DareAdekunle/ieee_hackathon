@@ -101,8 +101,10 @@ class OllamaLLM:
 
     # -------------------------------------------------------------- chat
     def chat(self, messages: list[dict], budget: Budget, purpose: str = "step", schema: dict | None = None,
-             max_tokens: int = 700, images: list | None = None) -> str:
-        """One model call (charged to the budget). images: list of file paths or bytes, attached to the last message."""
+             max_tokens: int = 700, images: list | None = None, temperature: float | None = None, seed: int | None = None,
+             think: bool = False) -> str:
+        """One model call (charged to the budget). images: list of file paths or bytes, attached to the last message.
+        temperature / seed override the defaults for this call only (used by best-of-k drafting)."""
         budget.check()
         msgs = [dict(m) for m in messages]
         if images:
@@ -112,7 +114,11 @@ class OllamaLLM:
                 enc.append(base64.b64encode(b).decode())
             msgs[-1]["images"] = enc
         opts = dict(self.options, num_predict=max(16, min(max_tokens, budget.tokens_left)))
-        payload = {"model": self.model, "messages": msgs, "stream": False, "think": False, "options": opts}
+        if temperature is not None:
+            opts["temperature"] = temperature
+        if seed is not None:
+            opts["seed"] = seed
+        payload = {"model": self.model, "messages": msgs, "stream": False, "think": bool(think), "options": opts}
         if schema is not None:
             payload["format"] = schema
         t = time.time()
@@ -141,7 +147,7 @@ class ScriptedLLM:
     def info(self) -> dict:
         return {"model": self.model, "digest": None, "parameter_size": "n/a (test double)"}
 
-    def chat(self, messages, budget: Budget, purpose="step", schema=None, max_tokens=700, images=None) -> str:
+    def chat(self, messages, budget: Budget, purpose="step", schema=None, max_tokens=700, images=None, temperature=None, seed=None, think=False) -> str:
         budget.check()
         if purpose == "plan":                        # sheet-selection call: tests script only the action loop
             budget.charge(1, sum(len(m["content"]) for m in messages) // 4, purpose, 0.0)

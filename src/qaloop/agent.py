@@ -782,10 +782,13 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 msgs.append({"role": "user", "content": "Stop calling tools. Give the final answer now (action: final)." if not ready or step else
                              "The blocks above ('Computed by code', 'Query results computed by code', 'NOT IN THE CHOSEN SHEET', 'Records for identifiers') already hold what this question needs. "
                              "Answer from it now (action: final): every requested number with its unit, then the conclusion."})
-            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", schema=final_schema if forced else (
+            _think = forced and os.environ.get("QALOOP_THINK") == "1" and budget.tokens_left > 5000 and bool(auto_block.strip())
+            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", think=_think, schema=final_schema if forced else (
                                schema if any(r_ is not None and isinstance(r_.value, (int, float)) and not isinstance(r_.value, bool)
                                              for r_ in st.results) or "calc" not in names or auto_block.strip() else schema_nocalc),
-                           max_tokens=FINAL_TOKENS if forced else STEP_TOKENS)
+                           max_tokens=(min(6000, budget.tokens_left - 2000) if _think else FINAL_TOKENS) if forced else STEP_TOKENS)
+            if _think and not str(raw).strip():                  # thinking used the whole allowance: answer once more without it
+                raw = llm.chat(msgs, budget, purpose="final_nothink", schema=final_schema, max_tokens=FINAL_TOKENS)
             act = _parse(raw)
             if act is None:
                 bad_json += 1
@@ -939,6 +942,69 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             final = " ".join(fl[:2])[:700] or final
         bad = _unsupported(final, allowed, vals)
     # a facts phase wrote lead ANSWER lines: the final answer must keep their main numbers and Yes/No (up to 2 repair calls, then the lead itself)
+    trace.append({"action": "lead_count", "n": len(_lead_lines(auto_block)), "block_chars": len(auto_block)})
+    _k = int(os.environ.get("QALOOP_BESTOFK", "0") or 0)
+    if _k > 1 and final and not bad:                                  # best-of-k: extra drafts at temperature > 0, picked by code against the facts block
+        _leads = _lead_lines(auto_block)
+        if _leads:
+            ctxq = f"{q.Question} {q.Context}"
+            base = [m for m in msgs]
+            while base and base[-1].get("role") == "assistant" and '"final"' in str(base[-1].get("content", "")):
+                base.pop()
+            def _score(ans):
+                miss = _lead_missing(_leads, ans, ctxq)
+                unsup = _unsupported(ans, allowed, vals)
+                return (len(miss) + 3 * len(unsup), len(str(ans)))
+            best, best_s, tried = final, _score(final), []
+            cands = [(final, _score(final))]
+            for i in range(_k - 1):
+                if budget.calls_left < 2 or budget.tokens_left < FINAL_TOKENS + 200:
+                    break
+                try:
+                    act = _parse(llm.chat(base, budget, purpose="draft", schema=final_schema, max_tokens=FINAL_TOKENS, temperature=0.7, seed=101 + i)) or {}
+                except BudgetExceeded:
+                    break
+                alt = act.get("answer")
+                if alt:
+                    sc = _score(alt)
+                    tried.append(sc[0])
+                    cands.append((alt, sc))
+                    if sc < best_s:
+                        best, best_s = alt, sc
+            if os.environ.get("QALOOP_VERIFY") == "1" and len({c[0].strip() for c in cands}) > 1:
+                # model critic on the two best drafts by code score: narrow yes/no checks against the code-made facts, then a combined rank
+                pool = sorted(cands, key=lambda c: c[1])[:2]
+                ranked = []
+                for txt, sc in pool:
+                    pen = 0
+                    facts_txt = "\n".join(l[:400] for l in _leads[:4])
+                    sysm = {"role": "system", "content": "You check an answer against FACTS computed by code. Reply with one JSON object only."}
+                    checks = (("completeness", _CRITIC_COMPLETE, 1,
+                               f"QUESTION: {q.Question}\nANSWER: {txt}\nDoes the ANSWER state every number, name and verdict that the QUESTION asks for? Answer true or false."),
+                              ("contradiction", _CRITIC_CONTRA, 2,
+                               f"FACTS:\n{facts_txt}\nANSWER: {txt}\nDoes the ANSWER contradict the FACTS in any number, name or verdict? Answer true or false."))
+                    for nm, schema_, weight, prompt in checks:      # two separate narrow calls: a 2B model answers one question at a time more reliably
+                        if budget.calls_left < 2 or budget.tokens_left <= 700:
+                            break
+                        try:
+                            cj = json.loads(llm.chat([sysm, {"role": "user", "content": prompt}], budget, purpose="critic_" + nm, schema=schema_, max_tokens=40))
+                            ok = bool(cj.get("answer"))
+                            pen += (0 if ok else weight) if nm == "completeness" else (weight if ok else 0)
+                        except Exception:
+                            pass
+                    ranked.append((sc[0] + pen, sc[1], txt))
+                ranked.sort(key=lambda r: (r[0], r[1]))
+                trace.append({"action": "critic_rank", "ranked": [(r[0], r[2][:80]) for r in ranked]})
+                best, best_s = ranked[0][2], (ranked[0][0], ranked[0][1])
+            trace.append({"action": "best_of_k", "k": _k, "base_score": _score(final)[0], "drafts": tried, "picked_score": best_s[0]})
+            final = best
+    if os.environ.get("QALOOP_LEADCHECK") == "append" and final:      # no model call: add the code-made sentences whose key values the answer lacks
+        _al = _lead_lines(auto_block)
+        if _al:
+            _add = _append_missing(_al, str(final), f"{q.Question} {q.Context}")
+            if _add:
+                trace.append({"action": "append_leads", "added": _add[:400]})
+                final = str(final).rstrip() + " " + _add
     leads = _lead_lines(auto_block) if os.environ.get("QALOOP_LEADCHECK") == "1" else []   # opt-in: it cannot tell required numbers from supporting ones (18 of 87 good answers flagged)
     if leads and final:
         miss = _lead_missing(leads, final, f"{q.Question} {q.Context}")
@@ -962,9 +1028,9 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 trace.append({"error": "budget: no call left for the lead check"})
                 break
         if miss:                                 # the code-made lead is the better answer than a draft that contradicts it
-            final = re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", leads[0]).strip()
+            final = re.sub(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:\s*", "", leads[0]).strip()
             if len(leads) > 1 and len(final) < 400:
-                final += " " + re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", leads[1]).strip()
+                final += " " + re.sub(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:\s*", "", leads[1]).strip()
             trace.append({"action": "answer_from_lead", "missing": miss[:5]})
     if rec_ev:                                  # records pinned for identifiers named in the question: cite them
         if _auto_res and os.environ.get("QALOOP_EVTIDY", "1") != "0":   # a dedicated phase named its own places: the generic first lookup's sheet is noise
@@ -999,11 +1065,11 @@ _NUMTOK = re.compile(r"(?<![\w.:/_-])-?\d[\d,]*\.?\d*(?![\w:/_-])")
 
 
 def _lead_lines(block: str) -> list[str]:
-    return [l.strip() for l in str(block).split("\n") if re.match(r"^[-*]\s*ANSWER[^:]*:", l.strip())]
+    return [l.strip() for l in str(block).split("\n") if re.match(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:", l.strip())]
 
 
 def _lead_nums(lead: str, ctx_text: str = "") -> list[float]:
-    t = re.sub(r"^[-*]\s*ANSWER[^:]*:\s*", "", lead)
+    t = re.sub(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:\s*", "", lead)
     seg = re.split(r"(?<=[a-z\)%\u00b2])\. (?=[A-Z])| NO,| YES,", t)[0]
     seg = re.sub(r"\([^)]*\)", " ", seg)          # parenthetical detail is not required
     seg = re.sub(r"\b(?:stop|trip|block|relation|way|node|route|id|ids|sequence|class|code|codes|modes?|sheet|page)\s+[\d,.]+", " ", seg, flags=re.I)
@@ -1024,6 +1090,43 @@ def _lead_nums(lead: str, ctx_text: str = "") -> list[float]:
     return out[:3]
 
 
+_CRITIC_COMPLETE = {"type": "object", "required": ["answer"], "properties": {"answer": {"type": "boolean"}}}
+_CRITIC_CONTRA = {"type": "object", "required": ["answer"], "properties": {"answer": {"type": "boolean"}}}
+_INSTR = re.compile(r"\b(state these|copy|write the answer|do not use outside|should say|say which|in the next line|the next line|report each|answer from these)\b", re.I)
+
+
+def _append_missing(leads: list[str], answer: str, ctx_text: str = "", cap: int = 420) -> str:
+    """Sentences of the code-made lead lines that carry a value (or the Yes/No verdict) the answer does not contain; instruction-like fragments are dropped."""
+    a = str(answer)
+    have = []
+    for m in _NUMTOK.findall(a.replace("\u2212", "-")):
+        try:
+            have.append(float(m.replace(",", "").rstrip(".")))
+        except ValueError:
+            pass
+    out = []
+    for lead in leads[:3]:
+        txt = re.sub(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:\s*", "", lead).strip()
+        for sent in re.split(r"(?<=[a-z\)%\u00b2\u00bd])\. (?=[A-Z(])|; (?=[A-Za-z])", txt):
+            sent = sent.strip().rstrip(".")
+            if len(sent) < 8 or _INSTR.search(sent):
+                continue
+            nums = []
+            for m in _NUMTOK.findall(re.sub(r"\([^)]*\)", " ", sent)):
+                try:
+                    f = float(m.replace(",", "").rstrip("."))
+                except ValueError:
+                    continue
+                if (f == int(f) and (abs(f) < 13 or 1900 <= abs(f) <= 2100)) or any(abs(f - x) <= max(0.006, abs(f) * 1e-9) for x in [float(w.replace(",", "").rstrip(".")) for w in _NUMTOK.findall(ctx_text) if re.fullmatch(r"-?[\d,]*\.?\d+", w.replace(",", "").rstrip("."))]):
+                    continue
+                nums.append(f)
+            lack = [f for f in nums if not any(abs(f - h) <= max(0.006, abs(f) * 1e-9) for h in have)]
+            if lack and sent[:60].lower() not in a.lower():
+                out.append(sent)
+    msg = "; ".join(dict.fromkeys(out))
+    return (msg[:cap].rstrip(" ,;") + ".") if msg else ""
+
+
 def _lead_missing(leads: list[str], answer: str, ctx_text: str = "") -> list[str]:
     a = str(answer)
     have = []
@@ -1036,7 +1139,7 @@ def _lead_missing(leads: list[str], answer: str, ctx_text: str = "") -> list[str
     for v in _lead_nums(leads[0], ctx_text):
         if not any(abs(v - h) <= max(0.006, abs(v) * 1e-9) for h in have):
             miss.append(f"the answer lacks the value {v:,.2f}".rstrip("0").rstrip(".") if v != int(v) else f"the answer lacks the value {int(v):,}")
-    m = re.match(r"^[-*]\s*ANSWER[^:]*:\s*(YES|NO)\b", leads[0])
+    m = re.match(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:\s*(YES|NO)\b", leads[0])
     if m:
         first = re.split(r"[.;\n]", a.strip())[0].lower()
         yes, no = bool(re.search(r"\byes\b", first)), bool(re.search(r"\bno\b|\bnot\b|n't|\bcannot\b|\bnever\b", first))
