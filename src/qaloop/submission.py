@@ -61,6 +61,10 @@ def validate(path: Path, ids: list[str] | None = None) -> dict:
         lines = [l.strip()[2:] for l in ev.splitlines() if l.strip().startswith("- ")]
         no_ev += not lines
         bad_ev += sum(1 for l in lines if l.split("|")[0].strip() not in known)
+    if empty:
+        problems.append(f"{empty} empty answers")
+    if no_ev:
+        problems.append(f"{no_ev} answers without evidence lines")
     if placeholder:
         problems.append(f"{placeholder} placeholder answers")
     if bad_ev:

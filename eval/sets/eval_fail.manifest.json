@@ -1,0 +1,95 @@
+{
+ "file": "eval_fail.parquet",
+ "rows": 132,
+ "sha256": "f7ea70529eea85424848bb3774de1cd6da38548b429bcefd6b85917201d5b7de",
+ "seed": 20261208,
+ "generator_version": "evalkit-0.1.0",
+ "created_utc": "2026-12-08T03:56:22+00:00",
+ "built_from": "Train families only (dft-bus-2026, hsy-energy-2024, liverpool-tpo-2026); no Test material",
+ "answers": "computed by citytools; no language model wrote any answer",
+ "by_domain": {
+  "transport": 52,
+  "buildings_energy": 49,
+  "urban_greenery": 31
+ },
+ "by_template": {
+  "fail.bus_two_places": 9,
+  "fail.bus_false_claim": 9,
+  "fail.bus_rank_gap": 9,
+  "fail.bus_edge_year": 9,
+  "fail.hsy_three_part": 9,
+  "fail.bus_sum_regions": 8,
+  "fail.hsy_rank_share": 8,
+  "fail.hsy_edge_year": 8,
+  "fail.hsy_both_rose": 8,
+  "fail.tpo_false_count": 8,
+  "fail.bus_both_rose": 8,
+  "fail.hsy_false_claim": 8,
+  "fail.hsy_long_sum": 8,
+  "fail.tpo_order_counts": 8,
+  "fail.tpo_date_pair": 8,
+  "fail.tpo_two_zones": 7
+ },
+ "failure_types": [
+  [
+   "A_omitted",
+   "dev",
+   16
+  ],
+  [
+   "A_omitted",
+   "held",
+   9
+  ],
+  [
+   "B_wrongline",
+   "dev",
+   8
+  ],
+  [
+   "B_wrongline",
+   "held",
+   17
+  ],
+  [
+   "C_premise",
+   "dev",
+   17
+  ],
+  [
+   "C_premise",
+   "held",
+   8
+  ],
+  [
+   "D_decline",
+   "dev",
+   8
+  ],
+  [
+   "D_decline",
+   "held",
+   17
+  ],
+  [
+   "E_digits",
+   "dev",
+   8
+  ],
+  [
+   "E_digits",
+   "held",
+   8
+  ],
+  [
+   "F_verdict",
+   "dev",
+   8
+  ],
+  [
+   "F_verdict",
+   "held",
+   8
+  ]
+ ]
+}

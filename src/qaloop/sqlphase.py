@@ -11,6 +11,7 @@ Costs 2–4 model calls. Non-generative parts only: DuckDB, GeoPandas. Nothing i
 from __future__ import annotations
 
 import json
+import os
 import re
 
 import pandas as pd
@@ -188,6 +189,7 @@ def cards(st) -> tuple[str, dict]:
                 views[vn] = sid
                 _FILEVIEW[src_file(sid)] = vn
                 _NUMCOLS.update(c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]))
+                _HYPH.update(str(c) for c in df.columns if "-" in str(c))
                 parts.append(_card(vn, src_file(sid) + (f" / {p.stem.split('__', 1)[1]}" if "__" in p.stem else ""), df))
     for name, (sid, lay) in register_vectors(st.source_ids).items():
         df = pcon().execute(f"SELECT * FROM {name} LIMIT 5000").df()
@@ -195,6 +197,7 @@ def cards(st) -> tuple[str, dict]:
         views[name] = sid
         _FILEVIEW.setdefault(src_file(sid), name)
         _NUMCOLS.update(c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]))
+        _HYPH.update(str(c) for c in df.columns if "-" in str(c))
         parts.append(_card(name, f"{src_file(sid)} layer {lay}", df).replace(f"{len(df)} rows", f"{n} rows", 1))
     txt = "\n\n".join(parts)
     if len(txt) > MAX_CARD_CHARS:
@@ -209,8 +212,19 @@ def cards(st) -> tuple[str, dict]:
 
 
 # ------------------------------------------------------------------ run
+_HYPH: set = set()                                      # column names that contain '-' (must be double-quoted in SQL)
+
+
+def _quote_hyphens(q: str) -> str:
+    for c in sorted(_HYPH, key=len, reverse=True):
+        q = re.sub(rf"(?<![\w\"'-]){re.escape(c)}(?![\w\"-])", f'"{c}"', q)
+    return q
+
+
 def _repair(q: str) -> str:
-    """Fix slips a small model makes repeatedly: TRY_CAST("x") AS DOUBLE, doubled quotes, backslash-escaped quotes."""
+    """Fix slips a small model makes repeatedly: TRY_CAST("x") AS DOUBLE, doubled quotes, backslash-escaped quotes,
+    unquoted hyphenated column names."""
+    q = _quote_hyphens(q)
     q = re.sub(r'(?i)TRY_CAST\(\s*("[^"]+"|\w+)\s*\)\s+AS\s+(\w+)', r"TRY_CAST(\1 AS \2)", q)
     q = re.sub(r"(?i)CAST\(\s*(\"[^\"]+\"|\w+)\s*\)\s+AS\s+(\w+)", r"CAST(\1 AS \2)", q)
     q = q.replace("\\'", "''")
@@ -461,6 +475,8 @@ def entities(question: str, context: str = "") -> list[str]:
     """Strings worth looking up in the data: quoted text, identifiers (MT_162, TPO453, 607), place/building names, dates."""
     txt = f"{question}"
     out: list[str] = []
+    slash_ids = [m.group(0) for m in re.finditer(r"(?<![\w/])\d{2,5}/[A-Za-z]{1,3}\d{0,3}\b", txt)]   # 2071/W1, 1912/A1, 175/T1: whole ID first
+    out += slash_ids
     for m in re.finditer(r"['\"“‘]([^'\"”’]{2,60})['\"”’]", txt):
         out.append(m.group(1).strip())
     for m in re.finditer(r"\b[A-Za-z]{1,6}[_-]?\d{1,6}[A-Za-z0-9_/-]*\b|\b[A-Z][A-Za-z]+_[A-Za-z0-9_]+\b", txt):
@@ -479,10 +495,77 @@ def entities(question: str, context: str = "") -> list[str]:
     seen, res = set(), []
     for e in out:
         e = e.strip(" .,;:?")
+        if any(e != sid and e in sid for sid in slash_ids):          # 'W1' is a fragment of '2071/W1'
+            continue
         if len(e) < 2 or e in skip or e.lower() in seen or re.fullmatch(r"\d{4}", e) or e.lower() in STOP or len(e.split()) > 5:
             continue
         seen.add(e.lower()); res.append(e)
     return res[:5]
+
+
+_COUNT_Q = re.compile(r"\bhow many\b|\bnumber of\b|\bcount\b|\bmost\b|\bfewest\b|\bfewer\b|\bleast\b|\blists? \d|\bhas \d", re.I)
+_NOT_COUNT_Q = re.compile(r"average|\bmean\b|\bsum\b|percent|\bshare\b|\barea\b|distance|\bdays?\b|\bdate", re.I)
+
+
+def has_lead(block: str) -> bool:
+    return str(block).startswith("ANSWER (computed by code")
+
+
+def _ground_lead(q, st, ents, counts, areas, dates=None) -> str:
+    """Plain code-made ANSWER line for count / area questions about IDs the question names (empty when nothing applies).
+    Also records what an answer must contain on st.lead_fix."""
+    from .tools import _CLAIM_Q
+    qt = str(q.Question)
+    ql = qt.lower()
+    order = [e for e in ents if e in areas or e in counts]
+    parts, req = [], {"nums": [], "verdict": None}
+    if dates:
+        e, (dc, days, va, vb) = next(iter(dates.items()))
+        if days is None:
+            miss = [c for c, v in zip(dc, (va, vb)) if v in ("", "None", "nan")]
+            parts.append(f"cannot be calculated — {' and '.join(miss)} is blank (missing) for {e}; do not estimate a number of days"
+                         + "".join(f"; {c} = {v}" for c, v in zip(dc, (va, vb)) if v not in ("", "None", "nan")))
+        else:
+            incl = bool(re.search(r"inclusive|including (?:both|the (?:start|first))", ql)) and not re.search(r"excluding", ql)
+            n_days = days + (1 if incl else 0)
+            parts.append(f"{e}: {dc[0]} = {va}; {dc[1]} = {vb}; {n_days} calendar days between them ({'both days counted' if incl else 'excluding the starting day'})")
+            req["nums"].append(float(n_days))
+    if parts:
+        st.lead_fix = {"lead": "; ".join(parts), "req": req}
+        return "; ".join(parts)
+    if len(areas) >= 1 and re.search(r"\barea\b|hectare|\bha\b|m²|square met", ql) and all(e in areas for e in ents if e in counts or e in areas):
+        ae = [e for e in order if e in areas]
+        parts.append("; ".join(f"{e} = {core.round_half_up(areas[e][0] / 1e4, 2):.2f} ha" for e in ae))
+        if len(ae) == 2:
+            a, b = ae
+            hi, lo = (a, b) if areas[a][0] >= areas[b][0] else (b, a)
+            d = (areas[hi][0] - areas[lo][0]) / 1e4
+            parts.append(f"larger: {hi}; difference = {core.round_half_up(d, 2):.2f} ha")
+            req["nums"].append(round(float(core.round_half_up(d, 2)), 2))
+        req["nums"] += [float(core.round_half_up(areas[e][0] / 1e4, 2)) for e in ae]
+    elif counts and _COUNT_Q.search(qt) and not _NOT_COUNT_Q.search(qt):
+        ce = [e for e in order if e in counts]
+        parts.append("; ".join(f"{e} = {counts[e][0]} rows in column {counts[e][1]}" for e in ce))
+        vals = [counts[e][0] for e in ce]
+        if len(ce) >= 2 and len(set(vals)) > 1:
+            hi, lo = max(ce, key=lambda e: counts[e][0]), min(ce, key=lambda e: counts[e][0])
+            parts.append(f"most: {hi} ({counts[hi][0]}); fewest: {lo} ({counts[lo][0]})")
+            req["nums"] += [float(counts[hi][0]), float(counts[lo][0])]
+        elif len(ce) == 1:
+            req["nums"].append(float(vals[0]))
+            if _CLAIM_Q.search(qt):                                     # 'a note says … lists N … is that right?'
+                rest = re.sub(re.escape(ce[0]), " ", qt)
+                rest = re.sub(r"\b[\w.-]+\.(?:csv|geojson|gpkg|json|ods|xlsx)\b|\b(?:19|20)\d{2}\b|\b\d{1,4}-\d{2}-\d{2}\b", " ", rest)
+                m = re.search(r"(?<![\w.])(\d{1,6})(?![\w.])", rest)
+                if m:
+                    ok = int(m.group(1)) == vals[0]
+                    req["verdict"] = "Yes" if ok else "No"
+                    parts.insert(0, f"{'Yes' if ok else 'No'} — the question's {m.group(1)} {'is right' if ok else 'is not right'}; actual count for {ce[0]} = {vals[0]}")
+    if not parts:
+        return ""
+    lead = "; ".join(parts)
+    st.lead_fix = {"lead": lead, "req": req}
+    return lead
 
 
 def ground(q, st, used: list, max_rows: int = 6):
@@ -492,7 +575,11 @@ def ground(q, st, used: list, max_rows: int = 6):
     if not ents:
         return "", []
     lines, evs = [], []
-    for sid in st.source_ids:
+    dates = {}
+    counts, areas = {}, {}                                    # entity -> (n, column) / (m2, key): feed the ANSWER lead
+    qtext = str(q.Question).lower()
+    named = [sid for sid in st.source_ids if src_file(sid).lower() in qtext]      # a file named in the question is the only one to read
+    for sid in (named if (named and os.environ.get('QALOOP_GROUND_NAMED', '1') == '1') else st.source_ids):
         fam = sources().loc[sid, "family"]
         frames = []
         if fam in TABULAR:
@@ -522,6 +609,43 @@ def ground(q, st, used: list, max_rows: int = 6):
                 n = int(mask.sum())
                 if n == 0:
                     continue
+                excols = [c for c in txtcols if int((df[c].astype(str).str.strip().str.lower() == e.lower()).sum())]
+                if excols and mask is exact and os.environ.get('QALOOP_GROUND_COLS', '1') == '1':
+                    nn = {c: int((df[c].astype(str).str.strip().str.lower() == e.lower()).sum()) for c in excols}
+                    cbest = max(nn, key=nn.get)
+                    if e not in counts or nn[cbest] > counts[e][0]:
+                        counts[e] = (nn[cbest], cbest, label)
+                    per = ", ".join(f"{c}: {int((df[c].astype(str).str.strip().str.lower() == e.lower()).sum())}" for c in excols[:3])
+                    lines.append(f"- {src_file(sid)}{' / ' + label if label else ''}: '{e}' is the whole value of a cell in column(s) {per} (row counts).")
+                    evs.append(Evidence(sid, f"{src_file(sid)}, {excols[0]}={e}", f"{int(mask.sum())} row(s) with this value"))
+                if n == 1 and re.search(r"\bdays?\b|elapsed|between|how long|how many (?:calendar )?days", qtext):
+                    dcols = sorted([c for c in df.columns if "date" in str(c).lower() and re.sub(r"[_-]", " ", str(c).lower()) in re.sub(r"[_-]", " ", qtext)],
+                                   key=lambda c: re.sub(r"[_-]", " ", qtext).find(re.sub(r"[_-]", " ", str(c).lower())))
+                    if len(dcols) == 2:
+                        row = df[mask].iloc[0]
+                        va, vb = str(row[dcols[0]]).strip(), str(row[dcols[1]]).strip()
+                        try:
+                            if va in ("", "None", "nan") or vb in ("", "None", "nan"):
+                                dates[e] = (dcols, None, va, vb)
+                            else:
+                                dates[e] = (dcols, core.days_between(va, vb), va, vb)
+                        except Exception:
+                            pass
+                if fam == "vector" and 0 < n <= 6 and re.search(r"\barea\b|hectare|\bha\b|m²|square met", qtext):
+                    try:
+                        from .tools import _crs
+                        code, _ = _crs(st, None, sid)
+                        gdf = spatial.load(sid, label or None)
+                        for ix in df.index[mask]:
+                            a_m2 = float(gdf.loc[[ix]].to_crs(code).area.iloc[0])
+                            key = excols[0] if excols else (txtcols[0] if txtcols else "")
+                            if n == 1:
+                                areas[e] = (a_m2, key)
+                            lines.append(f"- AREA of {src_file(sid)} feature {key}={e} in EPSG:{code} (planar, geometry not repaired): "
+                                         f"{a_m2:,.2f} m² = {a_m2 / 1e4:,.4f} ha = {core.round_half_up(a_m2 / 1e4, 2):.2f} ha (two decimals)")
+                            evs.append(Evidence(sid, f"{src_file(sid)}, {key}={e}", f"polygon area in EPSG:{code}"))
+                    except Exception:
+                        pass
                 if n > 400:
                     lines.append(f"- {src_file(sid)}{' / ' + label if label else ''}: {n} rows mention '{e}' (too many to list).")
                     continue
@@ -535,5 +659,7 @@ def ground(q, st, used: list, max_rows: int = 6):
                         evs.append(Evidence(sid, f"{src_file(sid)}, {key} {r[loc]}", f"row mentioning '{e}'"))
     if not lines:
         return "", []
-    block = "## Rows found by code for names/IDs/dates in the question (exact; cite the line/record)\n" + "\n".join(lines)[:3500] + "\n\n"
+    lead = _ground_lead(q, st, ents, counts, areas, dates)
+    block = ("ANSWER (computed by code; state every item in it with its unit, in this order): " + lead + "\n" if lead else "")
+    block += "## Rows found by code for names/IDs/dates in the question (exact; cite the line/record)\n" + "\n".join(lines)[:3500] + "\n\n"
     return block, [ToolResult(None, None, evs[:10])]

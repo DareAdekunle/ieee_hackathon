@@ -23,7 +23,9 @@ def _lines(b: str) -> set[str]:
 
 
 def _with(q, text):
-    r = q.copy()
+    if hasattr(q, "_replace"):                       # namedtuple row from DataFrame.itertuples()
+        return q._replace(Question=text)
+    r = q.copy()                                     # pandas Series / dict-like row
     r["Question"] = text
     return r
 

@@ -8,6 +8,7 @@ A run folder eval/runs/<name>/ holds:
 from __future__ import annotations
 
 import json
+import os
 import platform
 import time
 from datetime import datetime, timezone
@@ -28,12 +29,20 @@ def run_dir(name: str | None = None) -> Path:
     return d
 
 
+def _orchestrator() -> dict:
+    if os.environ.get("QALOOP_GRAPH") != "1":
+        return {"name": "reference (agent.answer_question)"}
+    from importlib.metadata import version
+    return {"name": "langgraph (qaloop.graph)", "langgraph": version("langgraph"), "langchain-core": version("langchain-core")}
+
+
 def write_config(d: Path, llm, question_set: str, extra: dict | None = None) -> dict:
     import citytools, evalkit
     cfg = {"created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "question_set": question_set,
            "model": llm.info(), "citytools": citytools.__version__, "evalkit": evalkit.__version__,
            "agent": {"max_tool_steps": agent.MAX_TOOL_STEPS, "step_tokens": agent.STEP_TOKENS,
-                     "final_tokens": agent.FINAL_TOKENS}, "python": platform.python_version(), **(extra or {})}
+                     "final_tokens": agent.FINAL_TOKENS}, "python": platform.python_version(),
+           "orchestrator": _orchestrator(), **(extra or {})}
     (d / "config.json").write_text(json.dumps(cfg, indent=1, default=str))
     return cfg
 
@@ -53,11 +62,17 @@ def run(df: pd.DataFrame, llm, d: Path, limit: int | None = None, verbose: bool 
     t0 = time.time()
     with open(d / "answers.jsonl", "a", encoding="utf-8") as f:
         for i, q in enumerate(todo.itertuples(), 1):
+            bud = Budget()
             try:
-                rec = agent.answer_question(q, llm, Budget(), verbose=verbose)
+                if os.environ.get("QALOOP_GRAPH") == "1":          # same pipeline as a LangGraph state graph (qaloop/graph.py)
+                    from . import graph
+                    rec = graph.answer_question(q, llm, bud, verbose=verbose)
+                else:
+                    rec = agent.answer_question(q, llm, bud, verbose=verbose)
             except Exception as e:                                 # never lose the run to one question
-                rec = {"ID": q.ID, "answer": "", "evidence": [], "calls": 0, "gen_tokens": 0, "prompt_tokens": 0,
-                       "within_limits": True, "seconds": 0, "steps": 0, "trace": [{"error": f"{type(e).__name__}: {e}"}]}
+                rec = {"ID": q.ID, "answer": "", "evidence": [], "calls": bud.calls, "gen_tokens": bud.gen_tokens,
+                       "prompt_tokens": bud.prompt_tokens, "within_limits": bud.calls <= bud.max_calls and bud.gen_tokens <= bud.max_tokens,
+                       "seconds": 0, "steps": 0, "trace": [{"error": f"{type(e).__name__}: {e}"}]}
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n"); f.flush()
             if progress_every and i % progress_every == 0:
                 el = time.time() - t0

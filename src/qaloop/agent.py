@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, bikephase, dccphase, desnzphase, docfacts, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
+from . import bagphase, bikephase, dccphase, desnzphase, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -246,6 +246,10 @@ def _sheet_years(sid, sheet) -> set:
     return {int(str(v)[:4]) for v in list(first.display) + list(heads.display)}
 
 
+ENGLISH_REGIONS = ["North East", "North West", "Yorkshire and the Humber", "East Midlands", "West Midlands", "East of England",
+                   "London", "South East", "South West"]
+
+
 def _auto_lookup(q, st, lock, used):
     """Code makes the obvious first lookup on the chosen sheet from the question's own years and labels, so the model
     starts from verified numbers instead of guessing a call. Returns (prompt block, trace entry, ready)."""
@@ -283,13 +287,22 @@ def _auto_lookup(q, st, lock, used):
                 if al:
                     ph = sheetrank._norm_label(m_.group(0))
                     labels = [x for x in labels if x not in ph and f" {x} " not in f" {ph} "] + [al[0]]
+            if re.search(r"\b(?:nine|9)\b[^.?]{0,15}regions|\bEnglish regions\b|\beach (?:English )?region\b|\ball (?:the )?(?:English )?regions\b", q.Question, re.I):
+                present = [r_ for r_ in ENGLISH_REGIONS if any(r_.lower() == str(t_).strip().lower() for t_ in texts)]
+                if len(present) >= 5:                                 # 'the nine English regions' = the region columns of this sheet, nothing else
+                    labels = present
             if not years or not labels:
                 return head, ({"action": "auto_lookup", "note": "missing year"} if head else None), bool(head)
-            args = {"source_id": sid, "sheet": sheet, "row_labels": years, "col_labels": labels[:6]}
+            args = {"source_id": sid, "sheet": sheet, "row_labels": years, "col_labels": labels[:9]}
         n = len(st.results) + 1
         r = T.run(st, "lookup_many", args)
         obs, _ = _observe(st, used, n, "lookup_many", r)
         blocks_txt = obs[:2500]
+        lead_ = (r.data or {}).get("lead") if isinstance(getattr(r, "data", None), dict) else ""
+        if lead_ and getattr(st, "lead_fix", None) is None:
+            st.lead_fix = {"lead": lead_, "req": (r.data or {}).get("lead_req") or {}}
+        if lead_:                                            # short code-made ANSWER line first (the 2B model quotes it instead of re-deriving)
+            blocks_txt = f"ANSWER (computed by code; state every item in it with its unit, in this order): {lead_}\n" + blocks_txt
         # files named in the question: the same lookup on each named file's best sheet (e.g. km from bus03, journeys from bus01)
         if not B:
             ql = q.Question.lower()
@@ -437,7 +450,9 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     """q: a row with ID, Question, Context, pack_id. Returns answer, evidence lines, budget use and a trace."""
     t0 = time.time()
     budget = budget or Budget()
-    ctx = retrieve.context(q.pack_id, q.Question, extra=q.Context, k=k)
+    # opt-in experiment switches (defaults unchanged): QALOOP_K = units retrieved, QALOOP_CTXCHARS = character budget for them
+    ctx = retrieve.context(q.pack_id, q.Question, extra=q.Context, k=int(os.environ.get("QALOOP_K") or k),
+                           budget_chars=int(os.environ.get("QALOOP_CTXCHARS") or 9000))
     st = T.QState(pack_id=q.pack_id, llm=llm, budget=budget, context=str(q.Context), question=str(q.Question))
     menu = T.menu(st)
     names = {t.name for t in menu}
@@ -576,16 +591,6 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 for rr in lres:
                     used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
                 sql_trace.append({"action": "raster_facts", "chars": len(lblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DOCFACTS", "1") != "0" and docfacts.applies(st.pack_id):
-        try:
-            fblock, fres = docfacts.block(q, st)
-            if fblock:
-                auto_block += fblock
-                for rr in fres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(fblock), "docfacts": True})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if os.environ.get("QALOOP_DESNZPHASE", "1") != "0" and desnzphase.applies(st.pack_id):
@@ -746,7 +751,11 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             except Exception as e:
                 sql_trace.append({"action": "table_facts", "error": f"{type(e).__name__}: {e}"[:200]})
             auto_block += rows_block
-            sql_block, sql_trace, sql_ok = sqlphase.run(q, st, llm, budget, used, guide_text=gt, rows_block=rows_block)
+            if sqlphase.has_lead(rows_block):                  # counts/areas of the named IDs are already computed: no model-written SQL
+                sql_block, sql_ok = "", True
+                sql_trace.append({"action": "sql_skipped", "reason": "ground lead"})
+            else:
+                sql_block, sql_trace, sql_ok = sqlphase.run(q, st, llm, budget, used, guide_text=gt, rows_block=rows_block)
             auto_block += sql_block
             if rows_block:
                 sql_trace.append({"action": "ground", "chars": len(rows_block)})
@@ -772,7 +781,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
         r"percent|%|share|change|differen|rise|rose|fell|increase|decrease|average|per journey|ratio|sum\b|add up|compare|between|higher|lower|"
         r"largest|smallest|highest|lowest|closest|which|how much more|how many more", ql_)
     ready = missing_ready or rec_ready or plain_lookup or sql_ok or any(t.get('action') in ('raster_facts', 'gtfs_facts') and 'error' not in t for t in sql_trace) or bool(
-        av and re.search(r"highest|closest|lowest|minus the sum", av) and "ERROR" not in av)
+        av and re.search(r"highest|closest|lowest|minus the sum|combined total of|verdict for|claim check", av) and "ERROR" not in av)
     valid_src = set(st.source_ids)
     try:
         for step in range(MAX_TOOL_STEPS + 2):
@@ -782,14 +791,16 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 msgs.append({"role": "user", "content": "Stop calling tools. Give the final answer now (action: final)." if not ready or step else
                              "The blocks above ('Computed by code', 'Query results computed by code', 'NOT IN THE CHOSEN SHEET', 'Records for identifiers') already hold what this question needs. "
                              "Answer from it now (action: final): every requested number with its unit, then the conclusion."})
-            _think = forced and os.environ.get("QALOOP_THINK") == "1" and budget.tokens_left > 5000 and bool(auto_block.strip())
-            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", think=_think, schema=final_schema if forced else (
+            _think = forced and os.environ.get("QALOOP_THINK") == "1" and budget.tokens_left > 9000 and bool(auto_block.strip())
+            raw = llm.chat(msgs, budget, purpose="final" if forced else "step", think=_think, schema=(None if _think else final_schema) if forced else (
                                schema if any(r_ is not None and isinstance(r_.value, (int, float)) and not isinstance(r_.value, bool)
                                              for r_ in st.results) or "calc" not in names or auto_block.strip() else schema_nocalc),
-                           max_tokens=(min(6000, budget.tokens_left - 2000) if _think else FINAL_TOKENS) if forced else STEP_TOKENS)
+                           max_tokens=(min(8000, budget.tokens_left - 2500) if _think else FINAL_TOKENS) if forced else STEP_TOKENS)
             if _think and not str(raw).strip():                  # thinking used the whole allowance: answer once more without it
                 raw = llm.chat(msgs, budget, purpose="final_nothink", schema=final_schema, max_tokens=FINAL_TOKENS)
             act = _parse(raw)
+            if act is None and _think and str(raw).strip():      # thinking ran without the JSON schema: take plain text as the answer
+                act = {"action": "final", "answer": str(raw).strip()}
             if act is None:
                 bad_json += 1
                 trace.append({"step": step, "error": "unparseable reply", "raw": raw[:300]})
@@ -943,6 +954,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
         bad = _unsupported(final, allowed, vals)
     # a facts phase wrote lead ANSWER lines: the final answer must keep their main numbers and Yes/No (up to 2 repair calls, then the lead itself)
     trace.append({"action": "lead_count", "n": len(_lead_lines(auto_block)), "block_chars": len(auto_block)})
+    final = _apply_lead_fix(st, final, trace, auto_block)
     _k = int(os.environ.get("QALOOP_BESTOFK", "0") or 0)
     if _k > 1 and final and not bad:                                  # best-of-k: extra drafts at temperature > 0, picked by code against the facts block
         _leads = _lead_lines(auto_block)
@@ -1062,6 +1074,30 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
 
 # ------------------------------------------------------------------ lead check: the answer must keep a facts phase's main numbers and verdict
 _NUMTOK = re.compile(r"(?<![\w.:/_-])-?\d[\d,]*\.?\d*(?![\w:/_-])")
+
+
+def _apply_lead_fix(st, final: str, trace: list, auto_block: str = "") -> str:
+    """The code-made lookup lead holds arithmetic on exactly the cells the question names. If the model's answer lacks a derived number
+    (total, difference, change) the lead requires, or contradicts its Yes/No, the answer is the lead itself; a missing Yes/No is prepended."""
+    lf = getattr(st, "lead_fix", None)
+    if not lf or not final or "## KEY FACTS" in str(auto_block):          # a dedicated dataset phase wrote the facts: leave its answer alone
+        return final
+    req, lead = lf.get("req") or {}, lf["lead"]
+    req = dict(req, nums=[n for n in (req.get("nums") or []) if abs(n) > 1e-9])   # a required value of 0 is a degenerate lookup, not a requirement
+    have = [abs(float(x.replace(",", "").rstrip("."))) for x in _NUMTOK.findall(str(final).replace("\u2212", "-"))
+            if re.fullmatch(r"-?[\d,]*\.?\d+", x.replace(",", "").rstrip("."))]
+    miss = [n for n in req.get("nums", []) if not any(abs(abs(n) - h) <= max(0.005, abs(n) * 1e-4) for h in have)]
+    verdict = req.get("verdict")
+    head = re.match(r"\s*(yes|no)\b", str(final), re.I)
+    wrong_verdict = bool(verdict and head and head.group(1).lower() != verdict.lower())
+    if miss or wrong_verdict:
+        trace.append({"action": "lead_fix", "reason": "missing %s" % miss if miss else "verdict flipped", "model_answer": str(final)[:200]})
+        out = lead[0].upper() + lead[1:]
+        return out.rstrip(".") + "."
+    if verdict and not head:
+        trace.append({"action": "lead_fix", "reason": "verdict prepended"})
+        return f"{verdict}. {str(final).lstrip()}"
+    return final
 
 
 def _lead_lines(block: str) -> list[str]:

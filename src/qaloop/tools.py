@@ -567,6 +567,139 @@ def _orient_blocks(st, sid, sheet, rl, cl, block, base, compare):
     return list(dict.fromkeys(R)), list(dict.fromkeys(Y)), list(dict.fromkeys(A)), b_, notes, cols_range
 
 
+# ---- arithmetic the question asks for over looked-up cells (combined total, higher/lower, verdicts) -----------------------
+_CLAIM_Q = re.compile(r"\bis (?:that|it|this|the (?:note|figure|claim|report|slide|statement))\b[^.?]{0,20}\b(?:correct|right|accurate|consistent|true)\b|"
+                      r"\bcorrect\?|\bconsistent with\b|\bis that right\b", re.I)
+_UP = r"\b(?:rise|rose|risen|increase[sd]?|grew|grow|growth|higher|up)\b"
+_DOWN = r"\b(?:fall|fell|fallen|decrease[sd]?|declined?|drop(?:ped)?|lower|down)\b"
+
+
+def _claimed_numbers(q: str) -> list:
+    """Figures a question quotes as a claim: decimals, thousands-separated numbers, or numbers with a unit; never years or file names."""
+    q = re.sub(r"\b[\w.-]+\.(?:ods|xlsx|csv|geojson|gpkg|json)\b|\bsheet \w+", " ", q)
+    out = []
+    for m in re.finditer(r"(?<![\w.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d+)\s*(%|percent|gwh|million|billion)?", q, re.I):
+        raw, unit = m.group(1), m.group(2)
+        v = float(raw.replace(",", ""))
+        if re.fullmatch(r"(?:19|20)\d{2}", raw) and not unit:
+            continue
+        if "." in raw or "," in raw or unit:
+            out.append((v, (unit or "").lower()))
+    return out
+
+
+def _cell_arith(st, got, rl, cl, compare_res, digits, blocks_=None):
+    """Code-made lines for the arithmetic a question asks for over the looked-up cells: combined total, higher/lower with the gap,
+    highest/lowest, 'did both rise' verdicts and 'is that figure correct' verdicts. Empty string when nothing applies."""
+    q = st.question
+    ql = q.lower()
+    out = []
+    vals = {}
+    for (bk, a, b), r in got.items():
+        try:
+            vals[(bk, a, b)] = (_num(st, r.value, "v"), r)
+        except Exception:
+            pass
+    if not vals:
+        return "", "", {}
+    req = {"nums": [], "verdict": None}                      # what an answer must contain: derived numbers and the Yes/No
+    lead = []                                                # a short plain-language ANSWER line, in the order the question asks
+    is_year = lambda x: bool(re.fullmatch(r"(?:19|20)\d{2}", str(x)))
+    uni = lambda r: (lambda m: m.group(1) if m else (r.unit or ""))(re.search(r"\(([^)]*)\)", str(r.unit or "")))
+    nd = lambda xs: 0 if all(abs(x - round(x)) < 1e-9 for x in xs) else int(digits or 2)
+    f = lambda x, n: f"{core.round_half_up(x, n):,.{n}f}" if n else f"{int(round(x)):,}"
+    if len(vals) == 1 and not (re.search(r"\bis (?:that|it|this)\b|\bconsistent\b|\bcorrect\b", ql)):
+        (bk0, a0, b0), (v0, r0) = next(iter(vals.items()))
+        u0 = uni(r0)
+        lead.append(f"{(str(bk0) + ' · ') if bk0 else ''}{b0} × {a0} = {f(v0, nd([v0]))}{(' ' + u0) if u0 else ''}")
+    # ---- entities: several columns in one row (or several rows in one column), none of them years ----
+    ents = None
+    if len(rl) == 1 and len(cl) >= 2 and not any(is_year(c) for c in cl):
+        ents = [((bk, a, b), b) for (bk, a, b) in vals if a == rl[0]]
+    elif len(cl) == 1 and len(rl) >= 2 and not any(is_year(r_) for r_ in rl):
+        ents = [((bk, a, b), a) for (bk, a, b) in vals if b == cl[0]]
+    if ents is None and blocks_ and len([b for b in blocks_ if b]) >= 2 and len({(a, b) for (_, a, b) in vals}) == 1:
+        ents = [(k, str(k[0])) for k in vals]               # one cell per area/block (stacked-block sheets)
+    if ents and len(ents) >= 2:
+        nums = [vals[k][0] for k, _ in ents]
+        names = [n for _, n in ents]
+        r0 = vals[ents[0][0]][1]
+        u = uni(r0)
+        n_ = nd(nums)
+        lead.append("; ".join(f"{nm} = {f(v, n_)}{(' ' + u) if u else ''}" for nm, v in zip(names, nums)))
+        if re.search(r"\bcombined\b|\bsum of\b|\badded together\b|\baltogether\b|\bin total\b|\btogether\b|\bwhat is the total\b|\btotal of\b", ql) \
+                and not re.search(r"\badd up to\b|\bshare\b|\bpercent", ql):
+            out.append(f"combined total of {', '.join(names)}: {f(sum(nums), n_)}{(' ' + u) if u else ''}")
+            lead.append(f"combined total of {', '.join(names)} = {f(sum(nums), n_)}{(' ' + u) if u else ''}")
+            req["nums"].append(round(sum(nums), n_))
+        if re.search(r"\bhigher\b|\blower\b|\bhighest\b|\blowest\b|\blarger\b|\blargest\b|\bsmaller\b|\bsmallest\b|\bmost\b|\bfewest\b|\bgreater\b|\bbigger\b|\bwhich\b", ql):
+            hi, lo = max(zip(nums, names)), min(zip(nums, names))
+            if hi[0] != lo[0]:
+                out.append(f"highest: {hi[1]} ({f(hi[0], n_)}{(' ' + u) if u else ''}); lowest: {lo[1]} ({f(lo[0], n_)}{(' ' + u) if u else ''}); "
+                           f"difference between them (highest minus lowest): {f(hi[0] - lo[0], n_)}{(' ' + u) if u else ''}")
+                lead.append(f"higher/highest: {hi[1]}; lower/lowest: {lo[1]}; difference = {f(hi[0] - lo[0], n_)}{(' ' + u) if u else ''}")
+                if re.search(r"by how much|difference|\bgap\b|how much (?:more|less|higher|lower)", ql):
+                    req["nums"].append(round(hi[0] - lo[0], n_))
+    # ---- direction verdicts and claim checks over change results ----
+    chg = (compare_res or {}).get("diff") or []
+    pct = (compare_res or {}).get("pct_change") or []
+    if chg:
+        if re.search(r"percent|%", ql):
+            req["nums"] += [round(x, 2) for _, x, _ in pct]
+        else:
+            req["nums"] += [round(x, 2) for _, x, _ in chg]
+        pmap = {w: x for w, x, _ in pct}
+        lead.append("change per place: " + "; ".join(f"{w} {x:+,.2f}{(' ' + (u_ or '').split('(')[-1].rstrip(')')) if u_ else ''}"
+                                                      + (f" ({pmap[w]:+.2f} %)" if w in pmap else "") for w, x, u_ in chg))
+    elif pct:
+        lead.append("% change: " + "; ".join(f"{w} {x:+.2f} %" for w, x, _ in pct))
+    both = re.search(r"\b(?:both|all|each|every)\b", ql)
+    up, down = re.search(_UP, ql), re.search(_DOWN, ql)
+    if chg and both and (up or down) and len(chg) >= 2:
+        want_up = bool(up) and not (down and ql.find(down.group(0)) < ql.find(up.group(0)))
+        ok = [w for w, x, _ in chg if (x > 0) == want_up and x != 0]
+        bad = [w for w, x, _ in chg if not ((x > 0) == want_up and x != 0)]
+        out.append(f"verdict for '{'rose' if want_up else 'fell'} in {'all' if len(chg) > 2 else 'both'}': {'YES' if not bad else 'NO'} "
+                   f"— {'rose' if want_up else 'fell'}: {', '.join(ok) or 'none'}; {'fell' if want_up else 'rose'}: {', '.join(bad) or 'none'}")
+        req["verdict"] = "Yes" if not bad else "No"
+        lead.insert(0, f"{'Yes' if not bad else 'No'} — {'rose' if want_up else 'fell'} in: {', '.join(ok) or 'none'}; {'fell' if want_up else 'rose'} in: {', '.join(bad) or 'none'}")
+    if _CLAIM_Q.search(q):
+        cl_nums = _claimed_numbers(q)
+        if cl_nums:
+            cand = []                                       # (label, value, kind)
+            for lst, kind in ((pct, "%"), (chg, "")):
+                for w, x, _ in lst:
+                    cand.append((w, x, kind))
+            if not cand and len(vals) == 1:
+                (k, (v, r_)), = vals.items()
+                cand.append((k[2] if k[1] and is_year(k[1]) else f"{k[2]} {k[1]}", v, ""))
+            if cand:
+                for cv, cu in cl_nums[:1]:
+                    pool = [c for c in cand if (cu in ("%", "percent")) == (c[2] == "%")] or cand
+                    hit = [c for c in pool if abs(abs(c[1]) - cv) <= max(0.01, abs(cv) * 0.0006) or abs(c[1] - cv) <= max(0.01, abs(cv) * 0.0006)]
+                    claim_dir = ("up" if up and not (down and ql.find(down.group(0)) < ql.find(up.group(0))) else ("down" if down else None)) if (chg or pct) else None
+                    if hit:
+                        c = hit[0]
+                        from_change = c[2] == "%" or c in [(w, x, "") for w, x, _ in chg]
+                        dir_ok = not (claim_dir and from_change) or (claim_dir == "up") == (c[1] > 0)
+                        out.append(f"claim check: the figure in the question ({cv:g}{' %' if cu in ('%', 'percent') else ''}) "
+                                   + ("MATCHES the sheet" if dir_ok else "has the right size but the WRONG DIRECTION")
+                                   + f" (actual {c[0]}: {f(c[1], int(digits or 2))}{' %' if c[2] == '%' else ''}); verdict: {'YES' if dir_ok else 'NO'}")
+                        req["verdict"] = "Yes" if dir_ok else "No"
+                        req["nums"] = [round(abs(c[1]), 2)]
+                        lead.insert(0, f"{'Yes' if dir_ok else 'No'} — the question's {cv:g}{' %' if cu in ('%', 'percent') else ''} "
+                                       f"{'is correct' if dir_ok else 'has the wrong direction'}; actual {c[0]}: {f(c[1], int(digits or 2))}{' %' if c[2] == '%' else ''}")
+                    else:
+                        c = pool[0]
+                        out.append(f"claim check: the figure in the question ({cv:g}{' %' if cu in ('%', 'percent') else ''}) does NOT match the sheet; "
+                                   f"the actual {c[0]} is {f(c[1], int(digits or 2))}{' %' if c[2] == '%' else ''}; verdict: NO")
+                        req["verdict"] = "No"
+                        req["nums"] = [round(abs(c[1]), 2)]
+                        lead.insert(0, f"No — the question's {cv:g}{' %' if cu in ('%', 'percent') else ''} is not correct; "
+                                       f"the actual {c[0]} is {f(c[1], int(digits or 2))}{' %' if c[2] == '%' else ''}")
+    return "".join(f"; {x}" for x in out), ("; ".join(lead) if out or chg or len(vals) == 1 else ""), req
+
+
 @tool("lookup_many", "Several cells at once: every row label × every column header (e.g. row_labels ['2019','2025'], "
       "col_labels ['London','rest of England']). Each value gets its own number $n. compare + base do the arithmetic "
       "per place: compare='share' base='2019' gives each place's 2025 value as % of its own 2019 value (also "
@@ -656,6 +789,7 @@ def lookup_many(st, source_id, sheet, row_labels, col_labels, mode="display", la
                         rr = ToolResult(core.round_half_up(x, int(digits or 2)), unit, ra.evidence + rb.evidence,
                                         [f"{who}: {o} {desc} {bs} = {A!r} vs {B!r}; exact {x!r}"], data={"exact": x})
                         parts.append((f"{who}: {o} {desc} {bs}", rr)); res[op_].append((who, x, unit))
+        compare_res = res
         for op_, lst in res.items():
             if not lst:
                 continue
@@ -672,6 +806,12 @@ def lookup_many(st, source_id, sheet, row_labels, col_labels, mode="display", la
             if len(lst) == 2:
                 gap = abs(lst[0][1] - lst[1][1])
                 value += f"; gap between the two {tag}s: {core.round_half_up(gap, int(digits or 2))}" + (" percentage points" if op_ in ("share", "pct_change") else "")
+    lead_, req_ = "", {}
+    try:
+        txt_, lead_, req_ = _cell_arith(st, got, rl, cl, locals().get("compare_res"), digits, blocks_)
+        value += txt_
+    except Exception:
+        pass
     if not compare and len(blocks_) >= 3 and "PKS" in [str(b) for b in blocks_]:
         for a_ in rl:
             for b_ in cl:
@@ -682,7 +822,7 @@ def lookup_many(st, source_id, sheet, row_labels, col_labels, mode="display", la
                               f"{core.round_half_up(vals['PKS'].value - tot, int(digits or 2))}")
     ev = [e for _, r in parts if isinstance(r, ToolResult) for e in r.evidence]
     ev = list({e.line(): e for e in ev}.values())
-    return ToolResult(value, None, ev, notes=onotes, data={"_parts": parts})
+    return ToolResult(value, None, ev, notes=onotes, data={"_parts": parts, "lead": lead_, "lead_req": req_})
 
 
 @tool("find_cells", "Cells whose text matches a pattern (labels, years, markers like [z]).",
