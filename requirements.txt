@@ -21,6 +21,15 @@ ifcopenshell==0.9.0.post1
 rapidocr-onnxruntime==1.4.4
 onnxruntime==1.32.0
 opencv-python==5.1.0.95
+# passage reranking for document packs (non-generative cross-encoder; BAAI/bge-reranker-v2-m3, revision 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e)
+torch==2.15.0
+sentence-transformers==6.3.0
+transformers==5.27.0
+huggingface_hub==2.7.0
+tokenizers==0.23.3
+safetensors==0.8.0
+scipy==1.18.1
+scikit-learn==1.10.0
 # only for the optional LangGraph orchestrator (QALOOP_GRAPH=1); the default run does not use it
 langgraph==1.2.25
 langchain-core==1.9.2

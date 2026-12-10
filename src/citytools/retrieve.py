@@ -425,8 +425,31 @@ def _named_file_boost(u: pd.DataFrame, query: str) -> np.ndarray:
     return boost
 
 
+UNIT_RERANK = os.getenv("CITYTOOLS_UNITRERANK", "docs")      # docs (document packs only) | all | off
+
+
+def _document_pack(pack_id: str) -> bool:
+    """A pack whose data sources are all documents with at least one PDF (papers, reports)."""
+    from .core import pack_sources
+    d = pack_sources(pack_id, "data")
+    return len(d) > 0 and bool((d.family == "document").all()) and any(str(f).lower().endswith(".pdf") for f in d.Original_File)
+
+
 def search(pack_id: str, query: str, k: int = 8, kinds: list[str] | None = None, mode: str = "auto",
            exclude_guides: bool = True, max_per_source: int | None = None, extra: str = "") -> pd.DataFrame:
+    """Top-k units of a pack for a query. For document packs the 40 best BM25 candidates are reordered by a cross-encoder
+    (`unitrerank`, a non-generative relevance model) before the top k are taken; other packs are plain BM25."""
+    if (UNIT_RERANK != "off" and k <= 12 and kinds is None and exclude_guides and max_per_source is None
+            and (UNIT_RERANK == "all" or _document_pack(pack_id))):
+        from . import unitrerank
+        pool = _search(pack_id, query, k=unitrerank.POOL, kinds=kinds, mode=mode, exclude_guides=exclude_guides,
+                       max_per_source=max_per_source, extra=extra)
+        return unitrerank.rerank(query, pool).head(k)
+    return _search(pack_id, query, k=k, kinds=kinds, mode=mode, exclude_guides=exclude_guides, max_per_source=max_per_source, extra=extra)
+
+
+def _search(pack_id: str, query: str, k: int = 8, kinds: list[str] | None = None, mode: str = "auto",
+            exclude_guides: bool = True, max_per_source: int | None = None, extra: str = "") -> pd.DataFrame:
     """Top-k units of a pack for a query. mode: 'bm25', 'dense', 'hybrid', or 'auto' (= CITYTOOLS_RETRIEVAL_MODE,
     default bm25). Dense/hybrid fall back to BM25 when no embedding backend is available.
 
