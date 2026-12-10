@@ -189,7 +189,7 @@ with no oracle should not replace a working context.
   table/JSON answers. **Public score 0.4556, against 0.4730 for v15 (−0.017).**
 - **Reading:** two submissions in a row (v16, v17) lost on the real judge after gaining locally. `eval_testsrc` names files
   and columns literally and uses a pandas oracle; real questions are wordier and more trap-like. Hand reads and local sets
-  did not predict either loss. `tablephase` is now opt-in (`QALOOP_TABLEPHASE=1`); the default build reproduces v15.
+  did not predict either loss. `tablephase` was later removed from the repository (see AGENTS.md section 9, 2026-12-10).
 - **Lesson:** the large gains (v5, v10, v15) came from packs with no dedicated step (rasters, point clouds, Hebrides,
   Helsinki, 3DBAG, Seremban, Sanborn). Changing answers that already worked did not pay. Next candidate: vector-layer facts
   for the vector packs, submitted as v15 plus those packs only, after diffing which answers change.

@@ -61,7 +61,6 @@ question + Context + pack_id
   │    point-cloud packs  pointphase     header, class/withheld/first-last counts, extents, Z in metres, density,
   │                                      teaching-grid counts
   │    document packs     docphase       (OFF, opt-in) paper choice, best PDF pages + sentences, arithmetic on question numbers
-  │    table/JSON/vector  tablephase     (OFF, opt-in) exact counts/shares/stats for the columns and values the question names
   │                       sqlphase       row grounding for names/IDs/dates + model-written read-only SQL on typed views
   │
   ├─ step loop (≤ 9 tool steps, schema-constrained JSON actions)
@@ -118,7 +117,7 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 | Spreadsheets (~72) | auto lookup + sheet ranking + block-aware lookups | strongest |
 | GTFS (32) | gtfsphase facts | in v5 (26 of 32 answers got a facts block); no reference set, so no isolated score; the holiday-date fix needs a re-run |
 | ESA WorldCover (28), Seattle LAZ (16) | raster/point facts | built; smoke 0.88 / 0.75 |
-| Tables, JSON, vector (~190) | tablephase facts (OFF by default, v17 worse) (named columns/values, exact counts, shares, stats) + grounding + model SQL | eval_testsrc 0.627 → 0.76 locally but v17 scored 0.4556 vs v15 0.47308; v17 pending |
+| Tables, JSON, vector (~190) |  grounding + model SQL | eval_testsrc 0.627 → 0.76 locally but v17 scored 0.4556 vs v15 0.47308; v17 pending |
 | Documents (64) | docphase: paper choice, PDF pages in full + best sentences with page numbers, code arithmetic on numbers the question prints | built (v16) but OFF: scored 0.4599 vs 0.4730 without it; enable with QALOOP_DOCPHASE=1 |
 | Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
 | Helsinki CityGML/OSM graph (24) | graphphase facts: exact-label counts, ID normalisation, enrichment links, heights, Dataset bbox check, 'Lautatarhankatu 10' building, named relations, parking and roof candidates | built (v13); ~19 of 24 answers match the facts on a hand read, no reference set |

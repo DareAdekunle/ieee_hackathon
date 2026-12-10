@@ -103,7 +103,7 @@ tolerance and with the right unit, yes/no stance, text match, evidence = source 
 
 ## Known limitations
 
-- Free-form SQL from a 2B model fails often on joins and casts; code-made table facts (`tablephase`, opt-in) helped locally but scored lower on the leaderboard (v17). Weakest local templates are percentages (0.21) and
+- Free-form SQL from a 2B model fails often on joins and casts; code-made table facts (a removed `tablephase` experiment) helped locally but scored lower on the leaderboard (v17). Weakest local templates are percentages (0.21) and
   distinct-value counts (0.42).
 - Document questions use passage retrieval plus the model. A code-made document step (`docphase`, full pages + code arithmetic) scored lower (v16 0.4599 vs v15 0.4730) and is off by default.
 - Sanborn map reading (v15) is partial: legend, notes, index and scale are read reliably; fill colour, storeys, roof marks and block membership depend on the vision model and a faded scan. Trap questions mix a computed number with a caveat, so no generic default exists; they depend on correct facts.

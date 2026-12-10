@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, bikephase, dccphase, desnzphase, docphase, docquote, doctable, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
+from . import bagphase, bikephase, dccphase, desnzphase, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -687,24 +687,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "raster_facts", "chars": len(vblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DOCPHASE") in ("1", "2", "3", "4") and docphase.applies(st.pack_id):   # 4 = table calculator + answer format on top of the generic context (doctable), 3 = quote-then-verify (docquote), 1 = old two-page block (v16 scored below v15), 2 = window retrieval
-        try:
-            dblock, dres = (doctable.block(q, st, llm, budget) if os.environ.get("QALOOP_DOCPHASE") == "4" else ((docquote.block(q, st, llm, budget) if os.environ.get("QALOOP_DOCPHASE") == "3" else docphase.block2(q, st, llm, budget)) if os.environ.get("QALOOP_DOCPHASE") in ("2", "3") else docphase.block(q, st, llm, budget)))
-            if dblock:
-                auto_block += dblock
-                for rr in dres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(dblock), "doc": True})
-                # the generic retrieved units may come from another paper: keep guides + source list only
-                if os.environ.get("QALOOP_DOCPHASE") != "4":      # mode 4 keeps the generic retrieved passages
-                    ctx = dict(ctx)
-                    ctx["text"] = ("## Pack guides (organiser conventions — follow them)\n" + ctx["guides"] +
-                                   "\n\n## Sources in this pack\n" + ctx["sources"])
-        except BudgetExceeded:
-            raise
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    elif docphase.applies(st.pack_id):
+    if docphase.applies(st.pack_id):
         # documents: keep the short retrieved snippets (a long prompt made the 2B model worse, v16) and add only the arithmetic
         # on numbers the question itself prints, computed by code
         qc = docphase.question_calcs(str(q.Question))
@@ -757,14 +740,6 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             rows_block, rows_res = sqlphase.ground(q, st, used)
             for rr in rows_res:
                 used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-            try:                                  # exact counts/shares/stats for the columns and values the question names
-                tfacts, tres = tablephase.facts(q, st) if os.environ.get("QALOOP_TABLEPHASE") == "1" else ("", [])
-                if tfacts:
-                    rows_block = tfacts + rows_block
-                    for rr in tres:
-                        used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-            except Exception as e:
-                sql_trace.append({"action": "table_facts", "error": f"{type(e).__name__}: {e}"[:200]})
             auto_block += rows_block
             if sqlphase.has_lead(rows_block):                  # counts/areas of the named IDs are already computed: no model-written SQL
                 sql_block, sql_ok = "", True

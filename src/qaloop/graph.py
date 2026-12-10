@@ -29,9 +29,9 @@ from citytools import records, retrieve
 from citytools.core import ToolResult, sources
 from . import agent as A
 from . import tools as T
-from . import (bagphase, bikephase, dccphase, desnzphase, docphase, docquote, doctable, dubphase, enbphase, esaphase, ethphase, gtfsphase, grdfphase,
+from . import (bagphase, bikephase, dccphase, desnzphase, docphase, dubphase, enbphase, esaphase, ethphase, gtfsphase, grdfphase,
                graphphase, hebphase, ifcphase, loadphase, montrealphase, pointphase, rasterphase, routes, sanbphase, seaphase,
-               seremphase, sncfphase, sqlphase, stats19phase, tablephase, toulousephase, ucdphase, vecphase, vicphase)
+               seremphase, sncfphase, sqlphase, stats19phase, toulousephase, ucdphase, vecphase, vicphase)
 from .llm import Budget, BudgetExceeded
 
 
@@ -184,25 +184,6 @@ def _raster_run(s):
 def n_doc(s: State) -> dict:
     """Documents: opt-in passage phase; otherwise only the arithmetic on numbers the question prints."""
     q, st = s["q"], s["st"]
-    if os.environ.get("QALOOP_DOCPHASE") in ("1", "2", "3", "4") and docphase.applies(st.pack_id):
-        auto_block, rec_ev, used, trace = s["auto_block"], list(s["rec_ev"]), s["used"], s["sql_trace"]
-        ctx = s["ctx"]
-        try:
-            dblock, dres = (doctable.block(q, st) if os.environ.get("QALOOP_DOCPHASE") == "4" else ((docquote.block(q, st, s["llm"], s["budget"]) if os.environ.get("QALOOP_DOCPHASE") == "3" else docphase.block2(q, st, s["llm"], s["budget"])) if os.environ.get("QALOOP_DOCPHASE") in ("2", "3") else docphase.block(q, st, s["llm"], s["budget"])))
-            if dblock:
-                auto_block += dblock
-                for rr in dres:
-                    used.append(rr); rec_ev = rec_ev + list(rr.evidence)
-                trace.append({"action": "raster_facts", "chars": len(dblock), "doc": True})
-                if os.environ.get("QALOOP_DOCPHASE") != "4":      # mode 4 keeps the generic retrieved passages
-                    ctx = dict(ctx)
-                    ctx["text"] = ("## Pack guides (organiser conventions — follow them)\n" + ctx["guides"] +
-                                   "\n\n## Sources in this pack\n" + ctx["sources"])
-        except BudgetExceeded:
-            raise
-        except Exception as e:
-            trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-        return {"auto_block": auto_block, "rec_ev": rec_ev, "ctx": ctx}
     if docphase.applies(st.pack_id):
         qc = docphase.question_calcs(str(q.Question))
         if qc:
@@ -224,14 +205,6 @@ def n_sql(s: State) -> dict:
         rows_block, rows_res = sqlphase.ground(q, st, used)
         for rr in rows_res:
             used.append(rr); rec_ev = rec_ev + list(rr.evidence)
-        try:
-            tfacts, tres = tablephase.facts(q, st) if os.environ.get("QALOOP_TABLEPHASE") == "1" else ("", [])
-            if tfacts:
-                rows_block = tfacts + rows_block
-                for rr in tres:
-                    used.append(rr); rec_ev = rec_ev + list(rr.evidence)
-        except Exception as e:
-            sql_trace.append({"action": "table_facts", "error": f"{type(e).__name__}: {e}"[:200]})
         auto_block += rows_block
         if sqlphase.has_lead(rows_block):                  # counts/areas of the named IDs are already computed: no model-written SQL
             sql_block, sql_ok = "", True
