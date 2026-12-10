@@ -29,7 +29,7 @@ from citytools import records, retrieve
 from citytools.core import ToolResult, sources
 from . import agent as A
 from . import tools as T
-from . import (bagphase, bikephase, dccphase, desnzphase, docphase, docquote, dubphase, enbphase, esaphase, ethphase, gtfsphase, grdfphase,
+from . import (bagphase, bikephase, dccphase, desnzphase, docphase, docquote, doctable, dubphase, enbphase, esaphase, ethphase, gtfsphase, grdfphase,
                graphphase, hebphase, ifcphase, loadphase, montrealphase, pointphase, rasterphase, routes, sanbphase, seaphase,
                seremphase, sncfphase, sqlphase, stats19phase, tablephase, toulousephase, ucdphase, vecphase, vicphase)
 from .llm import Budget, BudgetExceeded
@@ -184,19 +184,20 @@ def _raster_run(s):
 def n_doc(s: State) -> dict:
     """Documents: opt-in passage phase; otherwise only the arithmetic on numbers the question prints."""
     q, st = s["q"], s["st"]
-    if os.environ.get("QALOOP_DOCPHASE") in ("1", "2", "3") and docphase.applies(st.pack_id):
+    if os.environ.get("QALOOP_DOCPHASE") in ("1", "2", "3", "4") and docphase.applies(st.pack_id):
         auto_block, rec_ev, used, trace = s["auto_block"], list(s["rec_ev"]), s["used"], s["sql_trace"]
         ctx = s["ctx"]
         try:
-            dblock, dres = ((docquote.block(q, st, s["llm"], s["budget"]) if os.environ.get("QALOOP_DOCPHASE") == "3" else docphase.block2(q, st, s["llm"], s["budget"])) if os.environ.get("QALOOP_DOCPHASE") in ("2", "3") else docphase.block(q, st, s["llm"], s["budget"]))
+            dblock, dres = (doctable.block(q, st) if os.environ.get("QALOOP_DOCPHASE") == "4" else ((docquote.block(q, st, s["llm"], s["budget"]) if os.environ.get("QALOOP_DOCPHASE") == "3" else docphase.block2(q, st, s["llm"], s["budget"])) if os.environ.get("QALOOP_DOCPHASE") in ("2", "3") else docphase.block(q, st, s["llm"], s["budget"])))
             if dblock:
                 auto_block += dblock
                 for rr in dres:
                     used.append(rr); rec_ev = rec_ev + list(rr.evidence)
                 trace.append({"action": "raster_facts", "chars": len(dblock), "doc": True})
-                ctx = dict(ctx)
-                ctx["text"] = ("## Pack guides (organiser conventions — follow them)\n" + ctx["guides"] +
-                               "\n\n## Sources in this pack\n" + ctx["sources"])
+                if os.environ.get("QALOOP_DOCPHASE") != "4":      # mode 4 keeps the generic retrieved passages
+                    ctx = dict(ctx)
+                    ctx["text"] = ("## Pack guides (organiser conventions — follow them)\n" + ctx["guides"] +
+                                   "\n\n## Sources in this pack\n" + ctx["sources"])
         except BudgetExceeded:
             raise
         except Exception as e:
