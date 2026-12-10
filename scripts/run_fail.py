@@ -13,7 +13,7 @@ if half != "all": df = df[df.half == half]
 import re
 TPL = next((a.split("=",1)[1] for a in sys.argv if a.startswith("--tpl=")), None)
 if TPL: df = df[df.template_id.str.contains(TPL)]
-LLM = llm.OllamaLLM("qwen3.5:2b"); assert LLM.available()
+LLM = llm.OllamaLLM(os.environ.get("QALOOP_MODEL", "qwen3.5:2b")); assert LLM.available()
 d = runner.run_dir(name); runner.write_config(d, LLM, f"eval_fail {half}")
 ans = runner.run(df, LLM, d, progress_every=20)
 sc = runner.score(ans, df, d)

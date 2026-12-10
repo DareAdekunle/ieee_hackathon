@@ -6,7 +6,7 @@ os.environ["CITYTOOLS_PROJECT"] = str(ROOT); sys.path.insert(0, str(ROOT / "src"
 if "--graph" in sys.argv: os.environ["QALOOP_GRAPH"] = "1"
 import pandas as pd
 from qaloop import llm, runner
-LLM = llm.OllamaLLM("qwen3.5:2b"); assert LLM.available()
+LLM = llm.OllamaLLM(os.environ.get("QALOOP_MODEL", "qwen3.5:2b")); assert LLM.available()
 q = pd.read_parquet(ROOT / "data/catalog/questions.parquet").reset_index(drop=True)
 t = q[q.Split == "Test"]
 d = runner.run_dir(sys.argv[1]); runner.write_config(d, LLM, "Test, full run")

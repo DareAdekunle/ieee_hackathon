@@ -8,7 +8,7 @@ import pandas as pd
 from evalkit import build, train_elements
 from qaloop import llm, runner
 tag = sys.argv[1]
-LLM = llm.OllamaLLM("qwen3.5:2b"); assert LLM.available()
+LLM = llm.OllamaLLM(os.environ.get("QALOOP_MODEL", "qwen3.5:2b")); assert LLM.available()
 q = pd.read_parquet(ROOT / "data/catalog/questions.parquet").reset_index(drop=True)
 tr = q[q.Split == "Train"].copy(); tr["elements"] = tr.ID.map(lambda i: [e.to_dict() for e in train_elements.TRAIN_ELEMENTS[i]])
 d = runner.run_dir(f"regress_train_{tag}"); runner.write_config(d, LLM, "train 9")
