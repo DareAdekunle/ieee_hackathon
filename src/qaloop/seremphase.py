@@ -244,18 +244,32 @@ def block(q, st) -> tuple[str, list]:
 
 
 def _evidence(q, D, a_id, b_id, ev0):
-    """Cite the route ids, stop names and clock times the question names, in the feed file that holds them."""
+    """Cite the exact records: routes.txt / stops.txt lines for the route ids and stop names the question names, and the stop_times.txt lines
+    at those stops whose clock time the question names (physical line numbers, header = line 1)."""
     qt = str(q.Question)
     up = qt.upper()
     out = []
-    routes = [r for r in dict.fromkeys(D["routes"].route_id.astype(str)) if re.search(rf"(?<![A-Z0-9]){re.escape(r)}(?![A-Z0-9])", up)]
-    names = [n for n in dict.fromkeys(D["stops"].stop_name.dropna().astype(str)) if len(n) > 5 and _g(n) and _g(n) in _g(qt)]
-    times = list(dict.fromkeys(re.findall(r"\b\d{1,2}:\d{2}\b", qt)))
+    R, Sx, ST = D["routes"].copy(), D["stops"].copy(), D["st"].copy()
+    for df in (R, Sx, ST):
+        df["_line"] = df.groupby("feed").cumcount() + 2
+    routes = [r for r in dict.fromkeys(R.route_id.astype(str)) if re.search(rf"(?<![A-Z0-9]){re.escape(r)}(?![A-Z0-9])", up)]
+    names = [n for n in dict.fromkeys(Sx.stop_name.dropna().astype(str)) if len(n) > 5 and _g(n) and _g(n) in _g(qt)]
+    times = [t.zfill(5) for t in dict.fromkeys(re.findall(r"\b\d{1,2}:\d{2}\b", qt))]
     for tag, sid in (("A", a_id), ("B", b_id)):
-        r_here = [r for r in routes if r in set(D["routes"][D["routes"].feed == tag].route_id)]
-        n_here = [n for n in names if n in set(D["stops"][D["stops"].feed == tag].stop_name)]
-        if r_here:
-            out.append(Evidence(sid, f"{src_file(sid)}, routes.txt, route_id = {', '.join(r_here)}; trips.txt and stop_times.txt rows of those routes", "scheduled trips of the named route(s)"))
-        if n_here:
-            out.append(Evidence(sid, f"{src_file(sid)}, stops.txt, stop_name = {', '.join(n_here[:3])}; stop_times.txt rows at those stops" + (f" around {', '.join(times[:3])}" if times else ""), "stop records and scheduled times at the named place(s)"))
+        f = src_file(sid)
+        r_rows = R[(R.feed == tag) & R.route_id.isin(routes)]
+        for _, r in r_rows.iterrows():
+            out.append(Evidence(sid, f"{f}, routes.txt line {r._line} (route_id={r.route_id}, route_short_name={r.get('route_short_name', '')})", f"route {r.route_id}"))
+        s_rows = Sx[(Sx.feed == tag) & Sx.stop_name.isin(names)]
+        for _, r in s_rows.head(2).iterrows():
+            out.append(Evidence(sid, f"{f}, stops.txt line {r._line} (stop_id={r.stop_id}, stop_name={r.stop_name})", f"stop {r.stop_name}"))
+        if len(s_rows) and times:
+            hit = ST[(ST.feed == tag) & ST.stop_id.isin(set(s_rows.stop_id))]
+            hit = hit[hit.departure_time.str[:5].isin(times) | hit.arrival_time.str[:5].isin(times)]
+            if len(r_rows):
+                tr = set(D["trips"][(D["trips"].feed == tag) & D["trips"].route_id.isin(routes)].trip_id)
+                hit = hit[hit.trip_id.isin(tr)] if tr else hit
+            for _, r in hit.head(3).iterrows():
+                out.append(Evidence(sid, f"{f}, stop_times.txt line {r._line} (trip_id={r.trip_id}, stop_id={r.stop_id}, arrival_time={r.arrival_time}, departure_time={r.departure_time})",
+                                    "scheduled stop time"))
     return out or ev0

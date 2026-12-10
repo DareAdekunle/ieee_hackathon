@@ -59,6 +59,14 @@ def _dates(q: str) -> list[str]:
     return sorted(dict.fromkeys(out))
 
 
+def _ev_rows(sid, lines, claim, max_single=6):
+    """One evidence line per record when only a few rows are named (the organisers cite single lines), else a line range."""
+    ls = sorted({int(x) for x in lines})
+    if 0 < len(ls) <= max_single:
+        return [Evidence(sid, f"{src_file(sid)}, line {a:,}", claim) for a in ls]
+    return [_ev(sid, None, ls, claim)] if ls else []
+
+
 def _ev(sid, df, lines, claim):
     a, b = int(min(lines)), int(max(lines))
     return Evidence(sid, f"{src_file(sid)}, line {a:,}" if a == b else f"{src_file(sid)}, lines {a:,}-{b:,}", claim)
@@ -103,7 +111,7 @@ def block(q, st):
         wd = day[day.weathersit == 4]
         L.append(f"- Hourly rows with weathersit = 4: {len(w)} (hour.csv line{'s' if len(w) != 1 else ''} {', '.join(_n(x) for x in w._line)}); their cnt values {', '.join(_n(x) for x in w.cnt)}; mean cnt {_f(w.cnt.mean())}; "
                  f"min {_n(w.cnt.min())}, max {_n(w.cnt.max())}. Daily rows with weathersit = 4: {len(wd)}. So category 4 does not mean zero rentals, but {len(w)} hourly examples are a very small sample (of {_n(len(hr))} rows).")
-        ev.append(_ev(hsid, hr, list(w._line), "hourly rows with weathersit 4"))
+        ev += _ev_rows(hsid, list(w._line), "hourly rows with weathersit 4")
 
     # reconcile daily vs hourly
     if re.search(r"reconcile|disagree|daily .* hourly|hourly file", ql) and re.search(r"total", ql):
@@ -138,7 +146,7 @@ def block(q, st):
                 L.insert(0, f"- ANSWER for {d}: absent hour label(s) {', '.join(str(x) for x in miss) or 'none'}; mean normalised temp over the {len(h)} recorded hours = {_f(m1, 6)}; mean with zero inserted for the absent hour and divided by 24 = {_f(m2, 6)}; "
                             f"day.csv temp = {_f(md, 6)}. The mean over recorded hours ({_f(m1, 6)}) {'MATCHES' if abs(m1 - md) < 5e-7 else 'does not match'} the daily temp to six decimals; the zero-filled mean ({_f(m2, 6)}) {'MATCHES' if abs(m2 - md) < 5e-7 else 'does NOT match'} it.")
             if len(h):
-                ev.append(_ev(hsid, hr, list(h._line), f"hourly rows of {d}"))
+                ev += _ev_rows(hsid, list(h._line), f"hourly rows of {d}")
 
     # budget over several dates
     mb = re.search(r"(\d+(?:\.\d+)?) credits per casual rental, (\d+(?:\.\d+)?) per registered rental, plus (\d+(?:\.\d+)?) credits for each", ql)

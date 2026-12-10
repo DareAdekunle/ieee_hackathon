@@ -15,7 +15,7 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, bikephase, dccphase, desnzphase, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
+from . import bagphase, bikephase, dccphase, desnzphase, docphase, docquote, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
 from citytools.core import Evidence, ToolResult, sources, src_file
 
 from . import tools as T
@@ -409,9 +409,23 @@ def _tidy_evidence(ev, answer, question="", source_ids=None):
     out, seen = [], set()
     for sid, loc, claim, _ in rows:
         line = f"{sid} | {loc} | {claim}"
+        if os.environ.get("QALOOP_CLAIMENRICH", "0") == "1":
+            line = E.enrich_claim(line)
         if line not in seen:
             seen.add(line); out.append(line)
     return out
+
+
+def _with_guide(ev, q):
+    """Add the pack's best-matching guide / publisher-metadata passage as one more evidence line (opt-in: QALOOP_GUIDELINE=1; off by default since the evidence-format test scored worse)."""
+    if os.environ.get("QALOOP_GUIDELINE", "0") != "1":
+        return ev
+    from . import evidence as E
+    try:
+        extra = E.guide_lines(str(q.pack_id), str(q.Question), str(q.Context), list(ev))
+    except Exception:
+        return ev
+    return list(ev) + [x for x in extra if x not in ev]
 
 
 def _fallback_evidence(hits, guides_src, answer, n=3):
@@ -673,9 +687,9 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "raster_facts", "chars": len(vblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DOCPHASE") == "1" and docphase.applies(st.pack_id):   # off by default: v16 scored below v15
+    if os.environ.get("QALOOP_DOCPHASE") in ("1", "2", "3") and docphase.applies(st.pack_id):   # 3 = quote-then-verify (docquote), 1 = old two-page block (v16 scored below v15), 2 = window retrieval
         try:
-            dblock, dres = docphase.block(q, st, llm, budget)
+            dblock, dres = ((docquote.block(q, st, llm, budget) if os.environ.get("QALOOP_DOCPHASE") == "3" else docphase.block2(q, st, llm, budget)) if os.environ.get("QALOOP_DOCPHASE") in ("2", "3") else docphase.block(q, st, llm, budget))
             if dblock:
                 auto_block += dblock
                 for rr in dres:
@@ -1065,7 +1079,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             if line not in seen and len(ev) < 4:
                 seen.add(line); ev.append(line)
     _sids = getattr(q, "Source_IDs", None)
-    ev = _tidy_evidence(ev, ans_txt, str(q.Question), list(_sids) if _sids is not None else [])
+    ev = _with_guide(_tidy_evidence(ev, ans_txt, str(q.Question), list(_sids) if _sids is not None else []), q)
     return {"ID": q.ID, "answer": ans_txt, "evidence": ev[:10], "seconds": round(time.time() - t0, 1),
             "plan_sheets": plan, "unsupported_numbers": bad,
             **budget.summary(), "steps": len(trace), "trace": trace, "calls_log": budget.log}

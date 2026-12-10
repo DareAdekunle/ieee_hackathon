@@ -16,3 +16,5 @@ eval/runs/
 
 # Output and submissions
 outputs/
+# Test-derived oracle references (evaluation only; never used to train/tune or select answers)
+eval/oracle/

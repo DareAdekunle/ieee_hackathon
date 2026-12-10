@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -420,4 +421,85 @@ def block(q, st, llm=None, budget: Budget | None = None):
         ev.append(Evidence(arts[k]["sid"], f"{arts[k]['file']}, page {i}", _snippet(best or arts[k]["pages"][i - 1][:200])))
     tr = ToolResult(value="document facts: " + ", ".join(f"{arts[k]['file']} p{i}" for k, i in shown_pages), evidence=ev,
                     notes=calc_lines)
+    return "\n\n".join(parts) + "\n\n", [tr]
+
+
+# ------------------------------------------------------------------------------------- window retrieval (generic)
+RULES2 = """ANSWER RULES (documents)
+- Answer every part of the question, in the order asked. Start with the direct answer (Yes / No when it is a yes-no question).
+- Use ONLY the excerpts below. State each number the question asks for exactly as printed, with its unit, place, year and what it counts; \
+when a table row is shown, read the value from the column the question names. Give both numbers when two are compared.
+- If the question's premise or a quoted number is wrong, say what the source actually states, and where.
+- Keep apart what the source states and what it does not establish (causation, other years, other places).
+- Use the CALCULATIONS lines for derived numbers; do not do arithmetic yourself. Say "not stated" only if no excerpt prints the figure.
+- Name the page (and table or figure) the number comes from. 2-5 sentences."""
+
+
+PART_SYS = """You read a few excerpts from a paper or report and answer ONE request using only them.
+Copy numbers exactly as printed, with unit, place and year. When a table row is shown, read the value from the column that the request names
+(the line 'columns:' lists the column order). If two things are compared, give both values. If the excerpts do not print what is asked,
+write NOT FOUND. One or two sentences, no preamble."""
+
+
+def part_notes(llm, budget, pages, parts, file_of, max_parts=4):
+    """One short model call per part of the question, each over a small excerpt set for that part alone (a 2B model reads
+    1,500 characters far better than 4,000). Returns [(part, note, windows)]."""
+    from . import docretrieve
+    out = []
+    for part in parts[:max_parts]:
+        if budget.calls_left <= 4:
+            break
+        wins = docretrieve.retrieve_windows(pages, part, "", budget=1800, per_part=2)
+        if not wins:
+            continue
+        msgs = [{"role": "system", "content": PART_SYS},
+                {"role": "user", "content": f"REQUEST: {part}\n\nEXCERPTS:\n{docretrieve.render(wins, file_of)}\n\nAnswer the request."}]
+        try:
+            note = llm.chat(msgs, budget, purpose="doc_part", max_tokens=170).strip()
+        except Exception as e:
+            if "Budget" in type(e).__name__:
+                raise
+            continue
+        out.append((part, note, wins))
+    return out
+
+
+def block2(q, st=None, llm=None, budget=None):
+    """Window-based document facts: per-part retrieval over the pack's papers (docretrieve), code arithmetic on numbers the question prints."""
+    from . import docretrieve
+    arts = articles(q.pack_id)
+    if not arts:
+        return "", []
+    question = str(q.Question)
+    keys = list(arts)
+    pages = {k: arts[k]["pages"] for k in keys}
+    wins = docretrieve.retrieve_windows(pages, question, str(q.Context) if len(arts) == 1 else "")
+    if not wins:
+        return "", []
+    parts = ["## Computed by code — DOCUMENT FACTS (answer from this block)"]
+    calc_lines = question_calcs(question)
+    if calc_lines:
+        parts.append("CALCULATIONS (arithmetic by code):\n" + "\n".join("- " + x for x in calc_lines))
+    parts.append(RULES2)
+    notes = []
+    if llm is not None and budget is not None and os.environ.get("QALOOP_DOCPARTS", "1") != "0":
+        pl = docretrieve.split_parts(question)
+        if len(pl) >= 1:
+            notes = part_notes(llm, budget, pages, pl, {k: arts[k]["file"] for k in keys})
+    if notes:
+        parts.append("READINGS OF THE EXCERPTS, one per part of the question (use them; a part marked NOT FOUND may still appear in the excerpts below):\n" +
+                     "\n".join(f"- PART: {a}\n  READING: {re.sub(chr(10), ' ', b)}" for a, b, _ in notes))
+    parts.append("EXCERPTS (paper, physical PDF page):\n" + docretrieve.render(wins, {k: arts[k]["file"] for k in keys}))
+    ev = []
+    seen = set()
+    for w in wins:
+        key = (w["doc"], w["page"])
+        if key in seen:
+            continue
+        seen.add(key)
+        first = next((l for l in w["text"].split("\n") if len(l) > 25), w["text"][:120])
+        ev.append(Evidence(arts[w["doc"]]["sid"], f"{arts[w['doc']]['file']}, page {w['page']}", _snippet(first)))
+        if len(ev) >= 4:
+            break
+    tr = ToolResult(value="document excerpts: " + ", ".join(f"{arts[k]['file']} p{p}" for k, p in sorted(seen)), evidence=ev, notes=calc_lines)
     return "\n\n".join(parts) + "\n\n", [tr]
