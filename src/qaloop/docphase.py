@@ -77,4 +77,20 @@ def question_calcs(question: str) -> list[str]:
     if m and re.search(r"add|combin|total|sum|together|45,000|put", q, re.I) and not re.search("%", m.group(0)):
         a, b = num(m.group(1)), num(m.group(2))
         out.append(f"{_fmt(a)} + {_fmt(b)} = {_fmt(a + b)}")
+    # 'N ... "P%" of the M' -> does the printed percentage equal N / M ?
+    m = re.search(r"\b(\d[\d,]*)\b[^%\d]{0,50}?[\u201c\"'\u2018]?(\d+(?:\.\d+)?)\s*%[\u201d\"'\u2019]?\s+of\s+(?:the\s+|all\s+)?(\d[\d,]*)", q)
+    if m:
+        a, pr, b = num(m.group(1)), num(m.group(2)), num(m.group(3))
+        if b > a > 0:
+            share = round_half_up(a / b * 100, 2)
+            out.append(f"{_fmt(a)} of {_fmt(b)}: share = {_fmt(a)} / {_fmt(b)} x 100 = {share:,.2f}%; printed {_fmt(pr)}% "
+                       f"({'matches when rounded' if round(a / b * 100) == round(pr) else 'does not match'}; difference {round_half_up(abs(share - pr), 2):,.2f} percentage points)")
+    # NDVI from two band values: (NIR - Red) / (NIR + Red); in Landsat the NIR band number is the red band number + 1
+    if re.search(r"\bNDVI\b", q):
+        bands = re.findall(rf"band\s+(\d)\s+(?:is|=|of|at|reflectance(?: of)?)\s*{_NUM}", q, re.I)
+        if len(bands) == 2:
+            (b1, v1), (b2, v2) = [(int(b), num(v)) for b, v in bands]
+            nir, red = (v1, v2) if b1 > b2 else (v2, v1)
+            if nir + red:
+                out.append(f"NDVI = (NIR - Red) / (NIR + Red) = ({_fmt(nir)} - {_fmt(red)}) / ({_fmt(nir)} + {_fmt(red)}) = {(nir - red) / (nir + red):.3f}")
     return out
