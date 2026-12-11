@@ -133,8 +133,9 @@ def block(q, st):
         sel = [R[x] for x in labels[i0:i1 + 1]]
         S, P = sum(r["sold"] for r in sel), sum(r["purch"] for r in sel)
         avg = sum(r["loss"] for r in sel) / len(sel)
+        reported = ", ".join(f"{r['label']} {_f(r['loss'] * 100)}" for r in sel)
         L.append(f"- {mr.group(1)} through {mr.group(2)} ({len(sel)} periods): total sold {_f(S)} kWh, total purchased {_f(P)} kWh; combined loss = (purchased - sold) / purchased = {_f((P - S) / P * 100)} %; simple average of the reported loss percentages = {_f(avg * 100)} % "
-                 f"(reported: {', '.join(f'{r['label']} {_f(r['loss'] * 100)}' for r in sel)}); difference {_f(abs((P - S) / P - avg) * 100, 4)} percentage points.")
+                 f"(reported: {reported}); difference {_f(abs((P - S) / P - avg) * 100, 4)} percentage points.")
         ev.append(Evidence(usid, f"{src_file(usid)}, sheet Sheet1, rows {sel[0]['row']}-{sel[-1]['row']}", "periods summed"))
     if re.search(r"grow in .* relative to|ordinary percentage|stored fraction", ql) and len(years) >= 1:
         y1 = years[0]
