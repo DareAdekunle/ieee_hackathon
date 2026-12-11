@@ -687,6 +687,17 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "raster_facts", "chars": len(vblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+    if docphase.applies(st.pack_id) and os.environ.get("QALOOP_DOCSTORE", "1") == "1":
+        try:
+            from citytools import docstore
+            dblock, dres = docstore.block(st.pack_id, str(q.Question))
+            if dblock:
+                auto_block += dblock
+                for rr in dres:
+                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
+                sql_trace.append({"action": "doc_store", "chars": len(dblock)})
+        except Exception as e:
+            sql_trace.append({"action": "doc_store", "error": f"{type(e).__name__}: {e}"[:200]})
     if docphase.applies(st.pack_id):
         # documents: keep the short retrieved snippets (a long prompt made the 2B model worse, v16) and add only the arithmetic
         # on numbers the question itself prints, computed by code
@@ -945,6 +956,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     # a facts phase wrote lead ANSWER lines: the final answer must keep their main numbers and Yes/No (up to 2 repair calls, then the lead itself)
     trace.append({"action": "lead_count", "n": len(_lead_lines(auto_block)), "block_chars": len(auto_block)})
     final = _apply_lead_fix(st, final, trace, auto_block)
+    final = _doc_append(st, str(q.Question), final, trace)
     _k = int(os.environ.get("QALOOP_BESTOFK", "0") or 0)
     if _k > 1 and final and not bad:                                  # best-of-k: extra drafts at temperature > 0, picked by code against the facts block
         _leads = _lead_lines(auto_block)
@@ -1064,6 +1076,21 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
 
 # ------------------------------------------------------------------ lead check: the answer must keep a facts phase's main numbers and verdict
 _NUMTOK = re.compile(r"(?<![\w.:/_-])-?\d[\d,]*\.?\d*(?![\w:/_-])")
+
+
+def _doc_append(st, question: str, final: str, trace: list) -> str:
+    """Document packs: add table figures for the rows/columns the question names when the answer leaves them out (switch QALOOP_DOCAPPEND=0)."""
+    if os.environ.get("QALOOP_DOCAPPEND", "1") != "1" or not final or not docphase.applies(st.pack_id):
+        return final
+    try:
+        from citytools import docstore
+        new = docstore.append_missing(st.pack_id, question, final)
+        if new != final:
+            trace.append({"action": "doc_append", "added_chars": len(new) - len(final)})
+        return new
+    except Exception as e:
+        trace.append({"action": "doc_append", "error": f"{type(e).__name__}: {e}"[:200]})
+        return final
 
 
 def _apply_lead_fix(st, final: str, trace: list, auto_block: str = "") -> str:

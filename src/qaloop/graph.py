@@ -184,13 +184,26 @@ def _raster_run(s):
 def n_doc(s: State) -> dict:
     """Documents: opt-in passage phase; otherwise only the arithmetic on numbers the question prints."""
     q, st = s["q"], s["st"]
+    out: dict = {}
+    if docphase.applies(st.pack_id) and os.environ.get("QALOOP_DOCSTORE", "1") == "1":
+        try:
+            from citytools import docstore
+            dblock, dres = docstore.block(st.pack_id, str(q.Question))
+            if dblock:
+                s["sql_trace"].append({"action": "doc_store", "chars": len(dblock)})
+                s["auto_block"] = s["auto_block"] + dblock
+                for rr in dres:
+                    s["used"].append(rr)
+                out["rec_ev"] = list(s["rec_ev"]) + [e for rr in dres for e in rr.evidence]
+                out["auto_block"] = s["auto_block"]
+        except Exception as e:
+            s["sql_trace"].append({"action": "doc_store", "error": f"{type(e).__name__}: {e}"[:200]})
     if docphase.applies(st.pack_id):
         qc = docphase.question_calcs(str(q.Question))
         if qc:
             s["sql_trace"].append({"action": "doc_arith", "n": len(qc)})
-            return {"auto_block": s["auto_block"] + "## Computed by code (arithmetic on numbers printed in the question)\n" +
-                    "\n".join("- " + x for x in qc) + "\n\n"}
-    return {}
+            out["auto_block"] = out.get("auto_block", s["auto_block"]) + "## Computed by code (arithmetic on numbers printed in the question)\n" + "\n".join("- " + x for x in qc) + "\n\n"
+    return out
 
 
 def n_sql(s: State) -> dict:
@@ -506,6 +519,7 @@ def n_polish(s: State) -> dict:
     final_schema = s["final_schema"]
     trace.append({"action": "lead_count", "n": len(A._lead_lines(auto_block)), "block_chars": len(auto_block)})
     final = A._apply_lead_fix(s["st"], final, trace, auto_block)
+    final = A._doc_append(s["st"], str(q.Question), final, trace)
     _k = int(os.environ.get("QALOOP_BESTOFK", "0") or 0)
     if _k > 1 and final and not bad:
         _leads = A._lead_lines(auto_block)
