@@ -10,13 +10,14 @@ Every model call is charged to the per-question Budget (≤ 15 calls, ≤ 12,000
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
 
 from citytools import records, retrieve, sheetrank
 from . import bagphase, bikephase, dccphase, desnzphase, docfacts, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
-from citytools.core import Evidence, ToolResult, sources, src_file
+from citytools.core import Evidence, ToolResult, pct_change, pp_diff, round_half_up, share, sources, src_file
 
 from . import tools as T
 from .llm import Budget, BudgetExceeded
@@ -24,6 +25,8 @@ from .llm import Budget, BudgetExceeded
 MAX_TOOL_STEPS = 9          # tool calls before the answer is forced (leaves room for final + retries + vision)
 STEP_TOKENS = 600
 FINAL_TOKENS = 600
+ENGLISH_REGIONS = ["North East", "North West", "Yorkshire and the Humber", "East Midlands", "West Midlands",
+                   "East of England", "London", "South East", "South West"]
 
 SYSTEM = """You answer questions for city officials using ONLY the supplied sources and tools.
 
@@ -246,6 +249,49 @@ def _sheet_years(sid, sheet) -> set:
     return {int(str(v)[:4]) for v in list(first.display) + list(heads.display)}
 
 
+def _year_evidence(sid, sheet, question, blocks):
+    from citytools import cells
+
+    frame = cells._cells(sid)
+    frame = frame[frame.sheet == sheet]
+    pattern = r"(?:19|20)\d{2}(?:\s*[/-]\s*\d{2,4})?"
+    if blocks:
+        years = frame[(frame.row == blocks[0]["header"]) & (frame.col >= 2) & (frame.col < 30)]
+        years = years[years.display.astype(str).str.strip().str.fullmatch(pattern)].sort_values("col")
+    else:
+        years = frame[(frame.col == 1) & frame.display.astype(str).str.strip().str.fullmatch(pattern)].sort_values("row")
+    if years.empty:
+        return []
+    filename = src_file(sid)
+    first, last = years.iloc[0], years.iloc[-1]
+    loc = f"{filename}, sheet {sheet}, cells {first.cell}:{last.cell}"
+    evidence = [Evidence(sid, loc, "Published year labels in the sheet")]
+    requested = [int(y) for y in sheetrank.YEAR.findall(question)]
+    if len(requested) == 1:
+        ordered = sorted(((int(str(r.display).strip()[:4]), r) for _, r in years.iterrows()),
+                         key=lambda item: item[0])
+        before = [r for year, r in ordered if year < requested[0]]
+        after = [r for year, r in ordered if year > requested[0]]
+        for r in ([before[-1]] if before else []) + ([after[0]] if after else []):
+            evidence.append(Evidence(sid, f"{filename}, sheet {sheet}, cell {r.cell}", f"Year label {r.display}"))
+    if not blocks:
+        headings = frame[(frame.col == 1) & frame.display.astype(str).str.match(r"^Year ending", case=False)]
+        if len(headings) == 1:
+            row = int(headings.row.iloc[0])
+            headers = frame[(frame.row == row) & (frame.col > 1)]
+            area = re.search(r"\bfor (.+?) in the year ending March\b", question, re.I)
+            named = [h for _, h in headers.iterrows()
+                     if area and sheetrank._norm_label(h.display) == sheetrank._norm_label(area.group(1))]
+            first_rows = years[years.display.astype(str).str.strip() == str(first.display).strip()]
+            if len(named) == 1 and len(first_rows) == 1:
+                data = frame[(frame.row == first.row) & (frame.col == named[0].col)]
+                if len(data) == 1:
+                    c = data.iloc[0]
+                    evidence.append(Evidence(sid, f"{filename}, sheet {sheet}, cell {c.cell}",
+                                             f"{named[0].display}, first year {first.display}: {c.display}"))
+    return evidence
+
+
 def _auto_lookup(q, st, lock, used):
     """Code makes the obvious first lookup on the chosen sheet from the question's own years and labels, so the model
     starts from verified numbers instead of guessing a call. Returns (prompt block, trace entry, ready)."""
@@ -257,10 +303,17 @@ def _auto_lookup(q, st, lock, used):
         B = sheetrank.blocks(sid, sheet)
         years = [str(y) for y in sorted(years)]
         labels = list(sorted(names, key=len, reverse=True))
+        regional_rank = bool(re.search(r"\bEnglish regions?\b", q.Question, re.I)
+                             and re.search(r"\b(?:highest|lowest)\b", q.Question, re.I))
+        if regional_rank:
+            labels = list(ENGLISH_REGIONS)
         have = _sheet_years(sid, sheet)
         missing = [y for y in years if have and int(y) not in have]
         head = ""
         if missing:
+            year_evidence = _year_evidence(sid, sheet, q.Question, B)
+            if year_evidence:
+                used.append(ToolResult(None, evidence=year_evidence))
             head = (f"## NOT IN THE CHOSEN SHEET\nThe question names year(s) {missing}, but sheet {sheet} only has "
                     f"{_ranges(have)}. If the question asks for that year, the workbook cannot answer it: say so plainly, "
                     "state which years it does cover, and do not estimate or substitute another year.\n\n")
@@ -285,11 +338,13 @@ def _auto_lookup(q, st, lock, used):
                     labels = [x for x in labels if x not in ph and f" {x} " not in f" {ph} "] + [al[0]]
             if not years or not labels:
                 return head, ({"action": "auto_lookup", "note": "missing year"} if head else None), bool(head)
-            args = {"source_id": sid, "sheet": sheet, "row_labels": years, "col_labels": labels[:6]}
+            args = {"source_id": sid, "sheet": sheet, "row_labels": years,
+                    "col_labels": labels if regional_rank else labels[:6]}
         n = len(st.results) + 1
         r = T.run(st, "lookup_many", args)
         obs, _ = _observe(st, used, n, "lookup_many", r)
         blocks_txt = obs[:2500]
+        additional_results = []
         # files named in the question: the same lookup on each named file's best sheet (e.g. km from bus03, journeys from bus01)
         if not B:
             ql = q.Question.lower()
@@ -302,14 +357,656 @@ def _auto_lookup(q, st, lock, used):
                         n2 = len(st.results) + 1
                         r2 = T.run(st, "lookup_many", a2)
                         o2, _ = _observe(st, used, n2, "lookup_many", r2)
+                        additional_results.append((str(row.source_id), r2))
                         blocks_txt += f"\n(also on {f}, sheet {row.sheet})\n" + o2[:1200]
                     except Exception:
                         pass
         block = head + ("## Computed by code (verified lookups on the chosen sheet from the question's own years and labels; "
                         "use these values — look up more only if something else is needed)\n" + blocks_txt + "\n\n")
-        return block, {"action": "auto_lookup", "args": args, "value": str(r.value)[:200]}, False
+        lead = _regional_rank_lead(q, r) if regional_rank else None
+        if lead:
+            block = lead + "\n" + block
+        trace = {"action": "auto_lookup", "args": args, "value": lead or str(r.value)[:200]}
+        if lead:
+            region = re.match(r"ANSWER: (.+?) had the ", lead).group(1)
+            winner = next((item for label, item in r.data.get("_parts", [])
+                           if isinstance(label, str) and label.startswith(region + " × ")
+                           and isinstance(item, ToolResult)), None)
+            if winner:
+                trace["direct_answer"] = lead.removeprefix("ANSWER: ").strip()
+                trace["direct_evidence"] = winner.evidence_lines()
+        else:
+            direct = _direct_lookup_answer(q, st, args, r, additional_results)
+            if direct:
+                trace["direct_answer"], trace["direct_evidence"], trace["direct_reason"] = direct
+        return block, trace, False
     except Exception as e:
         return "", {"action": "auto_lookup", "error": f"{type(e).__name__}: {str(e)[:200]}"}, False
+
+
+def _regional_rank_lead(q, result):
+    """Make an exact lead for a regional ranking only when every requested region was read successfully."""
+    direction = re.search(r"\b(highest|lowest)\b", q.Question, re.I)
+    parts = getattr(result, "data", None)
+    parts = parts.get("_parts", []) if isinstance(parts, dict) else []
+    values = []
+    for label, item in parts:
+        if not isinstance(label, str) or " × " not in label or not isinstance(item, ToolResult):
+            continue
+        region = label.split(" × ", 1)[0].strip()
+        if region in ENGLISH_REGIONS and isinstance(item.value, (int, float)):
+            values.append((region, float(item.value), item))
+    if not direction or len(values) != len(ENGLISH_REGIONS):
+        return None
+    extreme = (max if direction.group(1).lower() == "highest" else min)(row[1] for row in values)
+    winners = [row for row in values if row[1] == extreme]
+    if len(winners) != 1:
+        return None
+    selected = winners[0]
+    region, _, item = selected
+    display = next((m.group(1) for note in item.notes
+                    if (m := re.search(r"display value '([^']+)'", note))), f"{item.value:g}")
+    unit = re.search(r"\(([^)]+)\)", str(item.unit or ""))
+    suffix = f" ({unit.group(1)})" if unit else (f" {item.unit}" if item.unit else "")
+    return f"ANSWER: {region} had the {direction.group(1).lower()} figure: {display}{suffix}."
+
+
+def _numeric_lookup_parts(result):
+    data = getattr(result, "data", None)
+    parts = data.get("_parts", []) if isinstance(data, dict) else []
+    return [(label, item) for label, item in parts
+            if isinstance(label, str) and isinstance(item, ToolResult)
+            and isinstance(item.value, (int, float)) and math.isfinite(float(item.value))
+            and item.evidence]
+
+
+def _display_value(result):
+    for note in result.notes:
+        match = re.search(r"display value '([^']+)'", note)
+        if match:
+            return match.group(1)
+    return f"{result.value:g}"
+
+
+def _lookup_evidence(result, claim):
+    return [Evidence(item.source_id, item.locator, claim).line() for item in result.evidence]
+
+
+def _direct_block_changes(q, st, args, result):
+    question = str(q.Question)
+    m = re.fullmatch(
+        r"Across (.+?), which city had the largest change in total energy consumption from (\d{4}) "
+        r"to (\d{4}) in GWh, and which had the largest percentage change\? Give the city and value for each\.",
+        question, re.I)
+    if (not m or st.value_mode != "stored"
+            or not re.search(r"\b(?:two|2) decimal places\b", str(st.context), re.I)
+            or re.search(r"\b(?:absolute|magnitude)\b", question, re.I)):
+        return None
+    names = [name.strip() for name in re.split(r",\s*|\s+and\s+", m.group(1)) if name.strip()]
+    blocks, years = args.get("block", []), args.get("col_labels", [])
+    if (len(names) < 2 or len(names) > 5 or len(names) != len(set(names))
+            or set(names) != set(blocks) or years != [m.group(2), m.group(3)]):
+        return None
+    parts = _numeric_lookup_parts(result)
+    values, evidence = {}, []
+    for name in names:
+        pair = []
+        for year in years:
+            found = [item for label, item in parts if label == f"{name}: {year} × Yhteensä"]
+            if len(found) != 1 or "(gwh)" not in str(found[0].unit or "").lower():
+                return None
+            pair.append(found[0])
+        a, b = pair
+        if a.value == 0:
+            return None
+        values[name] = (float(b.value) - float(a.value), pct_change(a.value, b.value))
+        for year, item in zip(years, pair):
+            evidence.extend(_lookup_evidence(item, f"{name} {year} total: {item.value:g} GWh (stored)"))
+    def winner(metric):
+        maximum = max(v[metric] for v in values.values())
+        return ", ".join(name for name in names if values[name][metric] == maximum), maximum
+    by_gwh, gwh = winner(0)
+    by_pct, pct = winner(1)
+    answer = (f"By GWh: {by_gwh}, {round_half_up(gwh, 2):,.2f} GWh. "
+              f"By percentage: {by_pct}, {round_half_up(pct, 2):,.2f}%.")
+    return answer, evidence, "ranked stored total changes for every named city"
+
+
+def _direct_share_gap(q, st, args, result):
+    question = str(q.Question)
+    if (not re.search(r"\bshare\b", question, re.I)
+            or not re.search(r"\bwhich\b.*\bhigher\b", question, re.I)
+            or not re.search(r"\bpercentage points?\b", question, re.I)
+            or not re.search(r"\b(?:each|both)\b", question, re.I)
+            or st.value_mode != "stored" or not re.search(r"\b(?:two|2) decimal places\b", str(st.context), re.I)):
+        return None
+    blocks, years = args.get("block", []), args.get("col_labels", [])
+    if (len(blocks) != 2 or blocks[0] == blocks[1] or len(years) != 1
+            or any(not re.search(r"\b" + re.escape(str(name)) + r"\b", question, re.I) for name in blocks)):
+        return None
+    values, evidence, sectors = {}, [], set()
+    for name in blocks:
+        prefix = f"{name} · {years[0]}: "
+        matches = [(label[len(prefix):-len(" as % of Yhteensä")], item)
+                   for label, item in _numeric_lookup_parts(result)
+                   if label.startswith(prefix) and label.endswith(" as % of Yhteensä")
+                   and item.unit == "%" and isinstance(item.data, dict)
+                   and isinstance(item.data.get("exact"), (int, float))
+                   and math.isfinite(float(item.data["exact"])) and len(item.evidence) == 2]
+        if len(matches) != 1:
+            return None
+        sector, item = matches[0]
+        sectors.add(sector)
+        values[name] = float(item.data["exact"])
+        evidence.extend(_lookup_evidence(item, f"{name} {years[0]}: {sector} and total used for the share"))
+    if len(sectors) != 1:
+        return None
+    left, right = blocks
+    gap = abs(pp_diff(values[left], values[right]))
+    if gap == 0:
+        comparison = "The shares are equal, a difference of 0.00 percentage points."
+    else:
+        winner = left if values[left] > values[right] else right
+        comparison = f"{winner}'s share was higher by {round_half_up(gap, 2):,.2f} percentage points."
+    answer = (f"In {years[0]}, {left}'s share was {round_half_up(values[left], 2):,.2f}% and "
+              f"{right}'s was {round_half_up(values[right], 2):,.2f}%. {comparison}")
+    return answer, evidence, "share gap computed from unrounded shares and verified source cells"
+
+
+def _direct_lookup_answer(q, st, args, primary, additional):
+    question = str(q.Question)
+    blocks = args.get("block") if isinstance(args.get("block"), list) else []
+    years = args.get("col_labels", [])
+    change = _direct_block_changes(q, st, args, primary)
+    if change:
+        return change
+    gap = _direct_share_gap(q, st, args, primary)
+    if gap:
+        return gap
+    lookup = re.fullmatch(
+        r"From (\S+\.ods), sheet (\S+), what was the (.+?) for (.+?) in the year ending March (\d{4})\? "
+        r"Give the figure as shown in the workbook, with its unit\.", question, re.I)
+    if lookup and st.value_mode == "display" and not blocks:
+        filename, sheet, measure, area, year = lookup.groups()
+        parts = _numeric_lookup_parts(primary)
+        if (len(parts) == 1 and src_file(args["source_id"]).lower() == filename.lower()
+                and args["sheet"].lower() == sheet.lower()
+                and args.get("row_labels") == [year]
+                and len(args.get("col_labels", [])) == 1
+                and sheetrank._norm_label(args["col_labels"][0]) == sheetrank._norm_label(area)):
+            label, item = parts[0]
+            loc = re.search(r"sheet (\S+), cell ([A-Z]+)(\d+)", item.evidence[0].locator)
+            unit = re.fullmatch(r"\s*(.*?)\s*\(([^)]+)\)\s*", str(item.unit or ""))
+            if loc and unit and loc.group(1).lower() == sheet.lower() and unit.group(1).lower() == measure.lower():
+                from citytools import cells as _cells
+                frame = _cells._cells(args["source_id"])
+                frame = frame[frame.sheet == sheet]
+                rows = frame[(frame.col == 1) & (frame.display.astype(str).str.strip() == year)]
+                header = next((re.search(r"column '.+?' = [A-Z]+ \(header ([A-Z]+\d+)\)", note)
+                               for note in item.notes if "header " in note), None)
+                heads = frame[frame.cell == header.group(1)] if header else frame.iloc[0:0]
+                if (len(rows) == 1 and int(rows.row.iloc[0]) == int(loc.group(3))
+                        and len(heads) == 1
+                        and sheetrank._norm_label(heads.display.iloc[0]) == sheetrank._norm_label(area)
+                        and label.lower() == f"{args['col_labels'][0]} × {year}".lower()):
+                    display = _display_value(item)
+                    answer = f"For {area} in the year ending March {year}, {filename} shows {display} ({measure}, {unit.group(2)})."
+                    return answer, item.evidence_lines(), "unique named sheet row, column and displayed unit"
+    if (re.search(r"\bper[- ]resident\b", question, re.I)
+            and re.search(r"\bGWh per resident\b", question, re.I)
+            and len(blocks) == 1 and len(years) == 1):
+        parts = _numeric_lookup_parts(primary)
+        if len(parts) != 1:
+            return None
+        _, item = parts[0]
+        if "asukasta kohti" not in str(item.unit or "").lower() or "(kwh)" not in str(item.unit or "").lower():
+            return None
+        header = T.run(st, "cell", {"source_id": args["source_id"], "sheet": args["sheet"], "ref": "AC1"})
+        if "kwh" not in str(header.value).lower():
+            return None
+        area = str(blocks[0])
+        place = "the metropolitan area" if area.upper() == "PKS" else area
+        possessive = "the metropolitan area's" if area.upper() == "PKS" else f"{place}'s"
+        year = str(years[0])
+        value = f"{round_half_up(float(item.value), 2):,.2f}"
+        answer = (f"The per-resident block is in kWh per resident, not GWh: {possessive} {year} total was "
+                  f"{value} kWh per resident.")
+        evidence = _lookup_evidence(item, f"{place}, {year} total per resident: {value} kWh per resident")
+        evidence.extend(header.evidence_lines())
+        return answer, evidence, "verified per-resident cell and unit header"
+
+    unit_ok = lambda item: "(gwh)" in str(item.unit or "").lower()
+    m = re.search(r"slide says (\w+)'s .*?changed by ([\d.,]+) GWh between (\d{4}) and (\d{4})", question, re.I | re.S)
+    if m and re.search(r"stored", question, re.I) and st.value_mode == "stored" and len(blocks) == 1:
+        y1, y2 = m.group(3), m.group(4)
+        parts = {label.split(" \u00d7 ")[0].strip(): item for label, item in _numeric_lookup_parts(primary)
+                 if " \u00d7 " in label and " minus " not in label}
+        a, b = parts.get(y1), parts.get(y2)
+        if a is None or b is None or not unit_ok(a) or not unit_ok(b):
+            return None
+        change = float(b.value) - float(a.value)
+        shown = f"{round_half_up(change, 2):.2f}"
+        claim_n = m.group(2)
+        if shown.rstrip("0").rstrip(".") == claim_n.rstrip("0").rstrip("."):
+            return None
+        answer = (f"No. Using the stored values the change is {shown} GWh; the slide's {claim_n} GWh "
+                  "comes from rounded display values.")
+        evidence = _lookup_evidence(a, f"{blocks[0]} {y1} stored value {a.value:g} GWh") + \
+            _lookup_evidence(b, f"{blocks[0]} {y2} stored value {b.value:g} GWh")
+        return answer, evidence, "stored values from the named cells; change computed by code"
+
+    if (re.search(r"four municipalities", question, re.I) and re.search(r"\bPKS minus the sum\b", question, re.I)
+            and len(blocks) == 5 and len(years) == 1):
+        parts = {label.split(":")[0].strip(): item for label, item in _numeric_lookup_parts(primary) if ":" in label}
+        if "PKS" not in parts or len(parts) != 5 or not all(unit_ok(i) for i in parts.values()):
+            return None
+        total = float(parts["PKS"].value)
+        others = [i for k, i in parts.items() if k != "PKS"]
+        ssum = sum(float(i.value) for i in others)
+        diff = total - ssum
+        yes = abs(round_half_up(diff, 2)) == 0
+        f = lambda v: f"{round_half_up(v, 2):,.2f}"
+        answer = (f"{'Yes' if yes else 'No'}. The four municipalities sum to {f(ssum)} GWh and PKS is {f(total)} GWh, "
+                  f"a difference of {f(diff)} GWh.")
+        evidence = [e for i in parts.values() for e in _lookup_evidence(i, f"{years[0]} stored value {i.value:g} GWh")]
+        return answer, evidence, "stored values of PKS and the four municipalities; sum computed by code"
+
+    if (re.search(r"\badded the vehicle miles\b", question, re.I) and re.search(r"\bvehicle kilometres\b", question, re.I)
+            and "bus02_km.ods" in question.lower() and "bus02_mi.ods" in question.lower()
+            and st.value_mode == "display"):
+        if not re.search(r"\btotal bus distance\b", question, re.I):
+            return None
+        from citytools import cells as _cells
+        found = {}
+        for source_id, result in [(str(args["source_id"]), primary), *additional]:
+            filename = src_file(source_id).lower()
+            parts = _numeric_lookup_parts(result)
+            if filename not in ("bus02_km.ods", "bus02_mi.ods") or len(parts) != 1:
+                continue
+            label, item = parts[0]
+            loc = re.search(r"sheet (\S+), cell ([A-Z]+)\d+", item.evidence[0].locator)
+            year = next((x for x in label.split(" × ") if re.fullmatch(r"\d{4}", x.strip())), None)
+            if not loc or not year:
+                return None
+            d_ = _cells._cells(source_id)
+            d_ = d_[d_.sheet == loc.group(1)]
+            years = d_[(d_.col == 1) & (d_.display.astype(str).str.strip() == year)].row
+            totals = d_[(d_.col == 2) & (d_.display.astype(str).str.strip() == "Total") & d_.row.isin(years)].row
+            has_types = d_[(d_.col == 2) & (d_.display.astype(str).str.strip().str.lower() == "service type")]
+            if has_types.empty and len(years) == 1:
+                found[filename] = item      # single table, no service-type blocks
+                continue
+            if len(totals) != 1:
+                return None
+            tot = T.run(st, "cell", {"source_id": source_id, "sheet": loc.group(1), "ref": f"{loc.group(2)}{int(totals.iloc[0])}"})
+            if not isinstance(tot.value, (int, float)):
+                return None
+            found[filename] = tot
+        if set(found) != {"bus02_km.ods", "bus02_mi.ods"}:
+            return None
+        km, mi = found["bus02_km.ods"], found["bus02_mi.ods"]
+        if float(mi.value) <= 0 or abs(float(km.value) / float(mi.value) - 1.609344) > 0.02 * 1.609344:
+            return None
+        km_display, mi_display = f"{round_half_up(float(km.value), 0):,.0f}", f"{round_half_up(float(mi.value), 0):,.0f}"
+        answer = (f"No. The miles and kilometre workbooks are alternative representations of the same distance, so they "
+                  f"must not be added. The kilometre figure is {km_display} million vehicle kilometres "
+                  f"({mi_display} million vehicle miles is the same distance in miles).")
+        evidence = [Evidence(i.source_id, i.locator, c).line() for r_, c in ((km, f"{km_display} million vehicle kilometres, Total service type"), (mi, f"{mi_display} million vehicle miles, Total service type")) for i in r_.evidence]
+        return answer, evidence, "km and miles cells agree with the unit conversion"
+
+    if not (re.search(r"\baverage distance per bus passenger journey\b", question, re.I)
+            and "bus03.ods" in question.lower() and "bus01.ods" in question.lower()
+            and st.value_mode == "display"):
+        return None
+    years_in_q, areas_in_q = sheetrank.question_entities(q.pack_id, question)
+    if len(years_in_q) != 1 or len(areas_in_q) != 1:
+        return None
+    year = str(next(iter(years_in_q)))
+    area = sheetrank._norm_label(next(iter(areas_in_q)))
+    results = [(str(args["source_id"]), primary), *additional]
+    selected = {}
+    for source_id, result in results:
+        filename = src_file(source_id).lower()
+        expected_unit = ("passenger kilometres (billions)" if filename == "bus03.ods"
+                         else "passenger journeys (millions)" if filename == "bus01.ods" else None)
+        if expected_unit is None:
+            continue
+        matches = []
+        for label, item in _numeric_lookup_parts(result):
+            labels = [sheetrank._norm_label(part) for part in label.split(" × ")]
+            if area in labels and year in labels and expected_unit in str(item.unit or "").lower():
+                matches.append(item)
+        if len(matches) != 1:
+            return None
+        selected[filename] = matches[0]
+    if set(selected) != {"bus03.ods", "bus01.ods"}:
+        return None
+    pkm, journeys = selected["bus03.ods"], selected["bus01.ods"]
+    if float(journeys.value) == 0:
+        return None
+    answer_value = round_half_up(float(pkm.value) * 1000 / float(journeys.value), 2)
+    pkm_display, journeys_display = _display_value(pkm), _display_value(journeys)
+    answer = (f"About {answer_value:.2f} km per journey: {pkm_display} billion passenger kilometres divided by "
+              f"{journeys_display} million passenger journeys.")
+    evidence = _lookup_evidence(pkm, f"{pkm_display} billion passenger kilometres used for the {area} {year} calculation")
+    evidence.extend(_lookup_evidence(journeys, f"{journeys_display} million passenger journeys used for the {area} {year} calculation"))
+    return answer, evidence, "ratio computed from the two verified displayed totals"
+
+
+def _direct_reference_reconcile(q, st):
+    question = str(q.Question)
+    if not (re.search(r"\brow[- ]for[- ]row\b", question, re.I)
+            and re.search(r"\breference\b", question, re.I)
+            and re.search(r"\bonly\b", question, re.I)):
+        return None
+    named = [sid for sid in st.source_ids if src_file(sid).lower() in question.lower()]
+    csv_sources = [sid for sid in named if src_file(sid).lower().endswith(".csv")]
+    geojson_sources = [sid for sid in named if src_file(sid).lower().endswith(".geojson")]
+    if len(csv_sources) != 1 or len(geojson_sources) != 1:
+        return None
+    csv_sid, geojson_sid = csv_sources[0], geojson_sources[0]
+    result = T.run(st, "compare_keys", {
+        "a_source_id": csv_sid, "a_column": "reference",
+        "b_source_id": geojson_sid, "b_column": "reference",
+    })
+    values = result.value
+    if not isinstance(values, dict) or not all(
+        isinstance(values.get(key), int) and values[key] >= 0
+        for key in ("only_A", "only_B", "dups_A", "dups_B")
+    ):
+        return None
+    csv_file, geojson_file = src_file(csv_sid), src_file(geojson_sid)
+    only_csv, only_geojson = values["only_A"], values["only_B"]
+    if only_csv or only_geojson:
+        answer = (f"No. The reference sets differ: {only_csv:,} references appear only in {csv_file} and "
+                  f"{only_geojson:,} only in {geojson_file}, so the files are not row-for-row copies.")
+    elif values["dups_A"] or values["dups_B"]:
+        answer = (f"No. No references are exclusive to either file, but {csv_file} has {values['dups_A']:,} "
+                  f"duplicate reference values and {geojson_file} has {values['dups_B']:,}; the keys are not "
+                  "one-to-one.")
+    else:
+        answer = (f"Yes. The reference sets match: no references appear only in either {csv_file} or {geojson_file}, "
+                  "so they can be joined by reference value.")
+    evidence = [
+        Evidence(csv_sid, f"{csv_file}, reference column",
+                 f"{only_csv:,} exclusive and {values['dups_A']:,} duplicate reference values").line(),
+        Evidence(geojson_sid, f"{geojson_file}, reference",
+                 f"{only_geojson:,} exclusive and {values['dups_B']:,} duplicate reference values").line(),
+    ]
+    return answer, evidence, "exact reference-key comparison between the two named sources"
+
+
+def _direct_zone_types(q, st):
+    question = str(q.Question)
+    if not re.search(r"\bhow many zones\b", question, re.I) or not re.search(r"\bzone types?\b", question, re.I):
+        return None
+    ref = re.search(r"\bTPO\s?(\d+)\b", question, re.I)
+    named = [sid for sid in st.source_ids if src_file(sid).lower().endswith(".geojson") and src_file(sid).lower() in question.lower()]
+    if not ref or len(named) != 1:
+        return None
+    from citytools import spatial
+    sid, key = named[0], "TPO" + ref.group(1)
+    layer = spatial.load(sid)
+    col = "tree-preservation-zone-type"
+    order = "tree-preservation-order"
+    if order not in layer.columns or col not in layer.columns:
+        return None
+    rows = layer[layer[order].astype(str).str.strip().str.upper() == key]
+    if rows.empty:
+        return None
+    counts = rows[col].fillna("").astype(str).str.strip().replace("", "blank").value_counts()
+    types = ", ".join(f"{n} {t}" for t, n in counts.items())
+    fname = src_file(sid)
+    answer = f"{key} has {len(rows)} zone(s) in {fname}: {types}."
+    evidence = [Evidence(sid, f"{fname}, properties.tree-preservation-order={key}, tree-preservation-zone-type",
+                         f"{len(rows)} zone features; zone types {types}").line()]
+    return answer, evidence, "exact count of zone features for the named reference in the named file"
+
+
+def _named_source(st, question, ext):
+    low = question.lower()
+    named = [sid for sid in st.source_ids if src_file(sid).lower().endswith(ext) and src_file(sid).lower() in low]
+    return named[0] if len(named) == 1 else None
+
+
+def _direct_tpo(q, st):
+    """Compute guarded spatial and register answers from the named files."""
+    question = str(q.Question)
+    from citytools import spatial, tables
+    m = re.search(r"area of .*?zone\s+(\d+/[A-Za-z]\d+)\b.*hectares.*British National Grid", question, re.I | re.S)
+    if m:
+        sid = _named_source(st, question, ".geojson")
+        if not sid:
+            return None
+        res = spatial.area(sid, 27700, key="reference", unit="ha", reference=m.group(1))
+        if len(res.evidence) != 1:
+            return None
+        fname = src_file(sid)
+        answer = f"Zone {m.group(1)} covers {round_half_up(res.value, 2)} hectares, from its published geometry in British National Grid metres."
+        return answer, [Evidence(sid, f"{fname}, properties.reference={m.group(1)}", "geometry area in EPSG:27700").line()], \
+            "planar area of the named zone in EPSG:27700"
+    m = re.search(r"how many orders in\s+(\S+\.csv)\s+have no features in\s+(\S+\.geojson).*appear in.*but not in the register", question, re.I | re.S)
+    if m and re.search(r"can the register.s order count be used as the layer.s", question, re.I):
+        reg = _named_source(st, m.group(1), ".csv")
+        lay = _named_source(st, m.group(2), ".geojson")
+        if not reg or not lay:
+            return None
+        df, layer = tables.table(reg), spatial.load(lay)
+        col = "tree-preservation-order"
+        if "reference" not in df.columns or col not in layer.columns:
+            return None
+        a = {v.strip() for v in df["reference"].dropna().astype(str) if v.strip()}
+        b = {v.strip() for v in layer[col].dropna().astype(str) if v.strip()}
+        rf, lf = src_file(reg), src_file(lay)
+        same = a == b
+        answer = (f"{len(a - b)} register orders in {rf} have no features in {lf}, and {len(b - a)} orders in {lf} "
+                  f"are not in the register. {'Yes' if same else 'No'} \u2014 "
+                  + ("the distinct order IDs match in the two files." if same else
+                     "the two files cover different order populations, so one file's order count cannot stand in for the other's."))
+        return answer, [Evidence(reg, f"{rf}, reference column", f"{len(a)} distinct orders").line(),
+                        Evidence(lay, f"{lf}, tree-preservation-order", f"{len(b)} distinct orders").line()], \
+            "exact set comparison of order identifiers between the register and the layer"
+    m = re.search(r"how far apart are trees\s+(\d+/T\d+)\s+and\s+(\d+/T\d+)\s*"
+                  r"\(both in\s+(TPO\w+)\).*?metres.*?British National Grid", question, re.I | re.S)
+    if m:
+        sid = _named_source(st, question, ".geojson")
+        if not sid or m.group(1).lower() == m.group(2).lower():
+            return None
+        layer = spatial.load(sid)
+        if "reference" not in layer.columns or "tree-preservation-order" not in layer.columns:
+            return None
+        for ref in (m.group(1), m.group(2)):
+            rows = layer[layer["reference"].astype(str) == ref]
+            if (len(rows) != 1 or str(rows["tree-preservation-order"].iloc[0]).upper() != m.group(3).upper()
+                    or rows.geometry.iloc[0] is None or rows.geometry.iloc[0].geom_type != "Point"
+                    or rows.geometry.iloc[0].is_empty):
+                return None
+        result = T.run(st, "distance", {"source_id": sid, "column": "reference",
+                                        "value_a": m.group(1), "value_b": m.group(2), "crs": 27700})
+        if not isinstance(result.value, (int, float)) or not math.isfinite(result.value):
+            return None
+        answer = (f"Trees {m.group(1)} and {m.group(2)} are "
+                  f"{round_half_up(result.value, 2):,.2f} m apart in British National Grid.")
+        return answer, result.evidence_lines(), "distance between unique named tree points in EPSG:27700"
+    m = re.search(r"how many individual tree points does\s+(\S+\.geojson)\s+list for order\s+(TPO\d+)", question, re.I)
+    if m:
+        sid = _named_source(st, question, ".geojson")
+        if not sid:
+            return None
+        layer = spatial.load(sid)
+        col = "tree-preservation-order"
+        if col not in layer.columns:
+            return None
+        n = int((layer[col].astype(str).str.strip().str.upper() == m.group(2).upper()).sum())
+        fname = src_file(sid)
+        return (f"{fname} lists {n} tree points with {col} {m.group(2).upper()}.",
+                [Evidence(sid, f"{fname}, properties.{col}={m.group(2).upper()}", f"{n} tree point features").line()],
+                "exact count of tree point features for the named order")
+    m = re.search(r"how many rows of\s+(\S+\.csv)\s+have no\s+(\w+)\s+recorded", question, re.I)
+    if m and re.search(r"particular date", question, re.I):
+        sid = _named_source(st, question, ".csv")
+        if not sid:
+            return None
+        df = tables.table(sid)
+        col = m.group(2)
+        if col not in df.columns:
+            return None
+        blank = int(df[col].astype(str).str.strip().isin(["", "NULL", "null", "None", "NaN", "nan"]).sum())
+        fname = src_file(sid)
+        answer = (f"{blank} of {len(df)} rows have a blank {col}. No \u2014 a blank is a missing value, "
+                  "not a date, so it should not be filled in or read as any particular date.")
+        return answer, [Evidence(sid, f"{fname}, column {col}", f"{blank} blank of {len(df)} rows").line()], \
+            "exact count of blank values in the named column"
+    return None
+
+
+def _direct_dates(q, st):
+    question = str(q.Question)
+    elapsed = (re.search(r"\b(TPO\d+[A-Za-z]?)\b", question, re.I)
+               and re.search(r"\bmade\b", question, re.I)
+               and re.search(r"\bconfirmed\b", question, re.I)
+               and re.search(r"\b(?:how many|number of)\s+(?:calendar\s+)?days\b", question, re.I)
+               and re.search(r"exclud(?:e|es|ing) the start(?:ing)? day", question, re.I))
+    iso = (re.search(r"\bgroup\s+(TPO\d+[A-Za-z]?\.[A-Za-z]\d+)\b", question, re.I)
+           and re.search(r"\bentry.date\b", question, re.I)
+           and re.search(r"\bday.first\b", question, re.I)
+           and re.search(r"\bISO\b", question, re.I))
+    if not (elapsed or iso) or not re.search(r"\.csv\b", question, re.I):
+        return None
+    sid = _named_source(st, question, ".csv")
+    if not sid:
+        return None
+    from citytools import tables
+    from citytools.core import days_between, to_date
+    from datetime import date, datetime
+
+    frame = tables.table(sid)
+    if "reference" not in frame or "_line" not in frame:
+        return None
+    filename = src_file(sid)
+    match = re.search(r"\b(TPO\d+[A-Za-z]?)\b", question, re.I)
+    if elapsed and match and {"made_date", "confirmed_date"} <= set(frame.columns):
+        rows = frame[frame.reference.astype(str).str.upper() == match.group(1).upper()]
+        if len(rows) != 1:
+            return None
+        row = rows.iloc[0]
+        try:
+            made = date.fromisoformat(str(row["made_date"]))
+            confirmed = date.fromisoformat(str(row["confirmed_date"]))
+        except ValueError:
+            return None
+        if confirmed < made:
+            return None
+        days = days_between(made, confirmed)
+        answer = (f"{match.group(1)} was made on {made.isoformat()} and confirmed on {confirmed.isoformat()}: "
+                  f"{days} calendar days, excluding the starting day.")
+        evidence = Evidence(sid, f"{filename}, line {int(row['_line'])}, reference={row['reference']}",
+                            f"made_date={made.isoformat()}, confirmed_date={confirmed.isoformat()}").line()
+        return answer, [evidence], "calendar-day difference from the uniquely identified record"
+    match = re.search(r"\bgroup\s+(TPO\d+[A-Za-z]?\.[A-Za-z]\d+)\b", question, re.I)
+    if iso and match and "entry-date" in frame:
+        rows = frame[frame.reference.astype(str).str.upper() == match.group(1).upper()]
+        if len(rows) != 1:
+            return None
+        row = rows.iloc[0]
+        raw = str(row["entry-date"])
+        try:
+            datetime.strptime(raw, "%d/%m/%Y")
+            value = to_date(raw).isoformat()
+        except ValueError:
+            return None
+        answer = f"The entry date of {match.group(1)} is {value}; the file records it as {raw}."
+        evidence = Evidence(sid, f"{filename}, line {int(row['_line'])}, reference={row['reference']}",
+                            f"entry-date {raw}").line()
+        return answer, [evidence], "day-first date from the uniquely identified record"
+    return None
+
+
+def _direct_marker(q, st):
+    question = str(q.Question)
+    match = re.search(r"\bfor (.+?) in the year ending March (\d{4}).*?"
+                      r"\((\S+\.ods), sheet (\S+)\).*?cell reads (\[[A-Za-z]+\])",
+                      question, re.I | re.S)
+    if not match or not re.search(r"\bcan (?:that|it|the (?:cell|marker)) be plotted as (?:zero|0)\b", question, re.I):
+        return None
+    area, year, filename, sheet, marker = match.groups()
+    sid = _named_source(st, question, ".ods")
+    if not sid or src_file(sid).lower() != filename.lower():
+        return None
+    from citytools import cells
+    frame = cells._cells(sid)
+    frame = frame[frame.sheet == sheet]
+    headers = frame[(frame.col == 1) & frame.display.astype(str).str.match(r"^Year ending", case=False)]
+    if len(headers) != 1:
+        return None
+    header_row = int(headers.row.iloc[0])
+    heads = frame[(frame.row == header_row) & (frame.col > 1)]
+    heads = heads[heads.display.map(sheetrank._norm_label) == sheetrank._norm_label(area)]
+    years = frame[(frame.col == 1) & (frame.row > header_row)
+                  & frame.display.astype(str).str.strip().str.fullmatch(re.escape(year))]
+    if len(heads) != 1 or years.empty:
+        return None
+    hits = frame[(frame.col == int(heads.col.iloc[0])) & frame.row.isin(years.row)
+                 & (frame.display.astype(str).str.strip().str.lower() == marker.lower())]
+    legend_pattern = re.compile(re.escape(marker) + r"\s*=\s*(not applicable|not available)\b", re.I)
+    legends = frame[frame.display.astype(str).map(lambda value: bool(legend_pattern.search(value)))]
+    if hits.empty or len(hits) > 9 or legends.empty:
+        return None
+    meanings = {legend_pattern.search(str(value)).group(1).lower() for value in legends.display}
+    if len(meanings) != 1:
+        return None
+    legend = legends.iloc[0]
+    meaning = meanings.pop()
+    answer = f"No. The cell shows {marker}, which the workbook defines as {meaning}; it is not a measured zero."
+    evidence = [Evidence(sid, item.locator, f"Cell displays marker {marker}").line()
+                for ref in hits.cell
+                for item in cells.cell(sid, sheet, str(ref), mode="display").evidence] + [
+        Evidence(sid, f"{filename}, sheet {sheet}, cell {legend.cell}", f"Legend: {marker} = {meaning}").line()
+    ]
+    return answer, evidence, "verified marker cell and workbook legend"
+
+
+def _missing_date_answer(question: str, record_block: str) -> str | None:
+    """Prevent a different date field from standing in for a blank requested date."""
+    if not re.search(r"\bmade\b", question, re.I) or not re.search(r"\bconfirmed\b", question, re.I):
+        return None
+    if not re.search(r"\bday|between\b", question, re.I):
+        return None
+    if len(re.findall(r"(?m)^\s*-\s+'[^']+'\s+in\s+", record_block)) != 1:
+        return None
+    made = re.search(r"\bmade_date=([^;\s]+)", record_block)
+    confirmed = re.search(r"\bconfirmed_date=([^;\s]+)", record_block)
+    if not made or not confirmed:
+        return None
+    missing = [field for field, match in (("made_date", made), ("confirmed_date", confirmed))
+               if match.group(1).lower() in {"<blank>", "null", "none"}]
+    if not missing:
+        return None
+    from datetime import date
+
+    def format_date(match):
+        return f"{date.fromisoformat(match.group(1)).day} {date.fromisoformat(match.group(1)).strftime('%B %Y')}"
+
+    if len(missing) == 2:
+        return "It cannot be calculated from this file because both made_date and confirmed_date are blank."
+    missing_field = missing[0]
+    other = confirmed if missing_field == "made_date" else made
+    try:
+        other_text = format_date(other)
+    except ValueError:
+        return None
+    other_field = "confirmed_date" if missing_field == "made_date" else "made_date"
+    return f"It cannot be calculated from this file because {missing_field} is blank; the {other_field} is {other_text}."
+
+
+def _direct_result(q, answer: str, evidence: list[str], t0: float, plan: list, budget: Budget, reason: str) -> dict:
+    answer = _clean_answer(answer)
+    source_ids = getattr(q, "Source_IDs", None)
+    ev = _tidy_evidence(evidence, answer, str(q.Question), list(source_ids) if source_ids is not None else [])
+    trace = [{"action": "direct_answer_template", "reason": reason}]
+    return {"ID": q.ID, "answer": answer, "evidence": ev[:10], "seconds": round(time.time() - t0, 1),
+            "plan_sheets": plan, "unsupported_numbers": [], **budget.summary(), "steps": len(trace),
+            "trace": trace, "calls_log": budget.log}
 
 
 def _parse(txt: str) -> dict | None:
@@ -439,6 +1136,10 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     budget = budget or Budget()
     ctx = retrieve.context(q.pack_id, q.Question, extra=q.Context, k=k)
     st = T.QState(pack_id=q.pack_id, llm=llm, budget=budget, context=str(q.Context), question=str(q.Question))
+    for direct_fn in (_direct_dates, _direct_marker):
+        direct = direct_fn(q, st)
+        if direct:
+            return _direct_result(q, *direct[:2], t0, [], budget, direct[2])
     menu = T.menu(st)
     names = {t.name for t in menu}
     schema = dict(ACTION_SCHEMA)
@@ -461,6 +1162,10 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     except Exception as e:                       # linking must never stop a question
         rec_block, rec_ev = "", []
         plan = list(plan) + [f"records error: {e}"]
+    missing_date_answer = _missing_date_answer(str(q.Question), rec_block)
+    if missing_date_answer:
+        return _direct_result(q, missing_date_answer, [e.line() for e in rec_ev], t0, plan, budget,
+                              "one of the requested date fields is blank")
     lock, unlocked = _lock_target(q), False
     used: list = []
     _auto_res: list = []
@@ -471,7 +1176,24 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     else:
         auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
         _auto_res = list(used)
+        if auto_trace and auto_trace.get("direct_answer") and auto_trace.get("direct_evidence"):
+            return _direct_result(q, auto_trace["direct_answer"], auto_trace["direct_evidence"], t0, plan, budget,
+                                  auto_trace.get("direct_reason", "all nine regional values were computed from the named sheet"))
     sql_ok, sql_trace = False, ([{"action": "raster_facts", "chars": len(ifc_block), "ifc": True}] if ifc_block else [])
+    try:
+        direct_reconcile = _direct_reference_reconcile(q, st)
+    except (T.ToolError, LookupError, KeyError, ValueError) as e:
+        direct_reconcile = None
+        sql_trace.append({"action": "direct_reference_reconcile",
+                          "error": f"{type(e).__name__}: {str(e)[:200]}"})
+    if not direct_reconcile:
+        try:
+            direct_reconcile = _direct_zone_types(q, st) or _direct_tpo(q, st)
+        except (T.ToolError, LookupError, KeyError, ValueError) as e:
+            sql_trace.append({"action": "direct_zone_types", "error": f"{type(e).__name__}: {str(e)[:200]}"})
+    if direct_reconcile:
+        answer, evidence, reason = direct_reconcile
+        return _direct_result(q, answer, evidence, t0, plan, budget, reason)
     if "gtfs" in st.families() or "archive" in st.families():
         try:
             gblock, gres = ("", [])

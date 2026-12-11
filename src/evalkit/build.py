@@ -12,7 +12,7 @@ import pandas as pd
 from . import audit, gen_bus, gen_hsy, gen_tpo
 from .schema import QA
 
-GENERATOR_VERSION = "evalkit-0.1.0"
+GENERATOR_VERSION = "evalkit-0.1.3"
 MODULES = [gen_bus, gen_hsy, gen_tpo]
 NS = uuid.UUID("6f1c2a52-6a9b-4c33-9a64-2f4f5d1c0e11")      # fixed namespace -> stable IDs for the same content
 

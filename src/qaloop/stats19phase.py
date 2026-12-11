@@ -244,8 +244,9 @@ def block(q, st):
         if re.search(r"30 ?march", ql):
             m = cm[cm.date == "30/03/2025"]
             n01 = int(((m.time >= "01:00") & (m.time < "02:00")).sum())
+            clock_detail = "; the file has no record timed in it" if n01 == 0 else f"; yet {n01} records are timed in it"
             L.append(f"- ANSWER: {_n(len(m))} {fo[1]} collisions are dated 30/03/2025 (30 March 2025). NO: you cannot convert every recorded time to UTC by simply subtracting one hour: the file has only HH:MM with no timezone or offset, "
-                     f"30 March 2025 is the clock-change day (the local hour 01:00-01:59 does not exist on that date{"; the file has no record timed in it" if n01 == 0 else f"; yet {n01} records are timed in it"}), and no UTC offset or transition rule is documented, so the timezone policy must be set before any conversion.")
+                     f"30 March 2025 is the clock-change day (the local hour 01:00-01:59 does not exist on that date{clock_detail}), and no UTC offset or transition rule is documented, so the timezone policy must be set before any conversion.")
             ev.append(_ev(ids["C"], f"police_force={fo[0]}; date=30/03/2025", f"{len(m)} collisions"))
         if re.search(r"03/04/2025|04/03/2025", ql):
             a, b = cm[cm.date == "03/04/2025"], cm[cm.date == "04/03/2025"]

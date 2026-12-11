@@ -19,12 +19,26 @@ Competition: <https://zindi.world/competitions/GenAI-for-Good-Challenge> (IEEE H
 | 2026-11-25 | v5 | 0.2542 | Code-made facts for ESA WorldCover rasters and the Seattle LAZ tile; table/GTFS phases |
 | 2026-11-26 | v10 | 0.2717 | + Outer Hebrides facts (24 Qs), share-query SQL repair, Victoria re-run (+0.017) |
 | 2026-11-28 | v15 | 0.4730 | + Helsinki graph, generalised Hebrides/Helsinki key facts, 3DBAG + Seremban, Sanborn (v11–v14 were never submitted; +0.201 over v10) |
+| 2026-12-02 | v21 | 0.6280 | + dataset-specific phases for vector, IFC, and multiple transport/energy/tree datasets |
+| 2026-12-05 | v26 | 0.7902 | Best submitted result; v23 per-dataset review, evidence rebuild, and verified fixes |
+| 2026-12-06 | fullHEAD | 0.7670 | Fresh full run without overlays or hand edits; likely closer to reproducible performance |
+| 2026-12-05 | v31 | 0.7645 | Small hand-edited variant; lower than v26 |
 | 2026-11-30 | v17 | 0.4556 | v15 + table facts for 131 table/JSON questions (eval_testsrc 0.627 → 0.768 locally): **worse** (−0.017), table phase now opt-in; v15 remains the best |
 | 2026-11-29 | v16 | 0.4599 | v15 + document phase (full pages, code arithmetic): **worse** (−0.013), reverted; v15 remains the best |
 
-**Best submission: v15 (0.4730).** v16 and v17 both gained locally and lost on the leaderboard, so local sets are not trusted to pick changes. Local numbers are for orientation only: Train (9 questions) 0.81–0.84, `eval_core` pilot 0.63, Test-source table set
-0.585. Local scores overstate the leaderboard because Test packs contain formats the Train families lack. The leaderboard
-(1 submission/day, 20 total, closes 13 Dec 2026) is the only independent measure.
+**Best submitted file: v26 (0.7902); reproducible full-run estimate: 0.765–0.77.** The score spread suggests substantial
+leaderboard or run noise, so one-question improvements are not yet reliably measurable. Local numbers are orientation
+only; Test packs contain formats the Train families lack. The leaderboard (1 submission/day, 20 total, closes 13 Dec
+2026) is the independent measure.
+
+The corrected Train-only `eval_core` v0.1.1 run scored 0.704. Replacing 34 answers with deterministic, evidence-backed
+code paths (regional ranks, missing dates, per-resident units, passenger-distance ratios, and reference-key
+reconciliation) scored 0.788 on the same run. This is a same-run overlay, not a fresh full model run or a leaderboard
+result; one regional rank was left unchanged because the winner could not be verified as unique.
+
+A fresh full run on `eval_core` v0.1.3 scored **0.9592** locally (219 questions; max 5 calls and 862 generated tokens
+per question). This corrected set rejects ambiguous bus lookups and selects total-service mileage cells. It differs from
+earlier sets and helped guide implementation, so the score is optimistic and does not establish a leaderboard result.
 
 ## Compliance (hard rules)
 
@@ -60,7 +74,8 @@ optionally `ifcopenshell`. The LLM client uses only `urllib`.
 
 ```bash
 ollama pull qwen3.5:2b            # ~3 GB; the Ollama app must be running
-# data/raw/ must hold the competition files (Train.csv, Test.csv, SourceManifest.csv, sources/ …)
+# Set CITYTOOLS_SOURCE_DATA_DIR if the source download folder differs from the default.
+# Notebook 01 copies its inputs into this worktree's ignored data/raw/ without modifying the originals.
 ```
 
 ## Reproduce
@@ -73,21 +88,15 @@ Run the notebooks in order; each is idempotent (skips existing outputs unless `F
 4. `03_retrieval.ipynb` — builds the per-pack index and the retrieval gate.
 5. `04_qa_loop.ipynb` — smoke question, Train, pilot, full Test run, then writes and validates the submission.
 
-From Python:
+For a reproducible Test run using the configured source folder's `SampleSubmission.md`:
 
-```python
-import sys, os; sys.path.insert(0, "src"); os.environ["CITYTOOLS_PROJECT"] = "."
-from qaloop import llm, runner, submission
-from citytools.core import questions
-L = llm.OllamaLLM("qwen3.5:2b", temperature=0.0, seed=7, num_ctx=16384)
-Q = questions().reset_index(drop=True); test = Q[Q.Split == "Test"].reset_index(drop=True)
-d = runner.run_dir("test_run"); runner.write_config(d, L, "Test run")
-ans = runner.run(test, L, d, progress_every=25)            # resumable: skips IDs already answered
-preds = {r.ID: {"answer": r.answer, "evidence": list(r.evidence)} for r in ans.itertuples()}
-submission.validate(submission.write(preds, "outputs/submissions/test_run.md"))
+```bash
+PYTHONPATH=src CITYTOOLS_PROJECT=. python -u scripts/run_test_submission.py --name test_run
 ```
 
-A full Test run takes about 2.5 hours on an Apple M3 Pro (~15–18 s per question).
+The script requires committed `src/` and `scripts/`, records the revision and input hashes, and resumes only when the
+configuration matches. It writes a validated file to `outputs/submissions/test_run.md`; upload it separately. Reuse
+the name only to resume an interrupted run. A full Test run can take several hours.
 
 ## Evaluating locally
 

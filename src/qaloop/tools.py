@@ -256,13 +256,13 @@ def sheet_view(st, source_id, sheet, range=None):
     return ToolResult(f"(grid shown, {len(v)} chars)", None, [Evidence(sid, f"{src_file(sid)}, sheet {sheet}")], data={"text": v})
 
 
-@tool("cell", "Value of one cell. mode: 'display' (as formatted) or 'stored' (full precision) — follow the Context.",
-      {"source_id": "str", "sheet": "str", "ref": "str like H23", "mode": "display|stored"}, {"spreadsheet"})
 def _mode(st, mode):
     m = st.value_mode
     return (m, f"mode set to '{m}' by the question's Context") if m and m != mode else (mode or "display", None)
 
 
+@tool("cell", "Value of one cell. mode: 'display' (as formatted) or 'stored' (full precision) — follow the Context.",
+      {"source_id": "str", "sheet": "str", "ref": "str like H23", "mode": "display|stored"}, {"spreadsheet"})
 def cell(st, source_id, sheet, ref, mode="display"):
     m, why = _mode(st, mode)
     r = cells.cell(_src(st, source_id), sheet, ref, m)
@@ -365,6 +365,8 @@ def lookup(st, source_id, sheet, row_label, col_label, mode="display", label_col
     spans = [(int(after_row or 0), None, None, None)]
     if block:
         bl = [b for b in B if b["label"].strip().lower() == str(block).strip().lower()]
+        if after_row:
+            bl = [b for b in bl if b["header"] >= int(after_row)]
         if not bl:
             raise ToolError(f"block {block!r} not in {sheet}; blocks: {list(dict.fromkeys(b['label'] for b in B))}"
                             if B else f"{sheet} is not a stack of blocks: omit block")
@@ -612,10 +614,17 @@ def lookup_many(st, source_id, sheet, row_labels, col_labels, mode="display", la
     globals()["_IN_BLOCK_LOOKUP"] = True                   # cells are looked up directly (labels were oriented above)
     try:
         for bk in blocks_:
+            block_after = after_row
+            if compare == "share" and bk:
+                matching = [b for b in sheetrank.blocks(sid_, sheet)
+                            if b["label"].strip().lower() == str(bk).strip().lower()
+                            and all(a in b["rows"] for a in rl)]
+                if len(matching) == 1:
+                    block_after = max(int(after_row or 0), matching[0]["header"])
             for a, b in pairs:
                 tag = (f"{bk}: " if bk and len(blocks_) > 1 else "") + f"{b} × {a}"
                 try:
-                    r = lookup(st, source_id, sheet, a, b, mode=mode, label_col=label_col, after_row=after_row, cols=cols, block=bk)
+                    r = lookup(st, source_id, sheet, a, b, mode=mode, label_col=label_col, after_row=block_after, cols=cols, block=bk)
                     parts.append((tag, r)); ok += 1; got[(bk, a, b)] = r
                 except (ToolError, LookupError, KeyError, ValueError) as e:
                     parts.append((tag, f"ERROR: {str(e)[:300]}"))

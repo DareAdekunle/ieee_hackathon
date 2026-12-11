@@ -43,7 +43,7 @@ GEOS = set(REGIONS) | {"England", "Scotland", "Wales", "Great Britain", "England
                        "English metropolitan areas", "English non-metropolitan areas"}
 
 
-def _pick_series(rng, min_years=2, regions_only=False):
+def _pick_series(rng, min_years=2, regions_only=False, all_regions=False):
     cat = _numeric(bus_catalogue())
     keys = cat.groupby(["src", "sheet"]).size()
     keys = keys[keys > 20].index.tolist()
@@ -54,7 +54,8 @@ def _pick_series(rng, min_years=2, regions_only=False):
         if not re.search(r"\([^)]+\)", meas) or re.search(r"described|column", meas, re.I):
             continue                                    # needs a real 'Measure (unit)' row
         s = s[s.area.isin(GEOS)]                         # geographic columns only
-        if s.area.nunique() < 3 or (regions_only and s.area.isin(REGIONS).sum() < 5):
+        region_count = s.loc[s.area.isin(REGIONS), "area"].nunique()
+        if s.area.nunique() < 3 or (regions_only and region_count < (len(REGIONS) if all_regions else 5)):
             continue
         if "per cent" in s.measure.iloc[0].lower() or "percentage" in s.measure.iloc[0].lower() or "index" in s.measure.iloc[0].lower():
             continue
@@ -65,9 +66,16 @@ def _pick_series(rng, min_years=2, regions_only=False):
 
 def lookup_value(rng):
     s = _pick_series(rng)
+    all_cells = bus_catalogue()
+    all_cells = all_cells[(all_cells.src == s.src.iloc[0]) & (all_cells.sheet == s.sheet.iloc[0])]
+    repeated = all_cells.duplicated(["area", "year"], keep=False)
+    ambiguous = set(zip(all_cells.loc[repeated, "area"], all_cells.loc[repeated, "year"]))
+    s = s[[pair not in ambiguous for pair in zip(s.area, s.year)]]
+    if s.empty:
+        raise ValueError("no unambiguous area/year cells in sheet")
     r = s.sample(1, random_state=rng.randint(0, 10**6)).iloc[0]
     what, unit = unit_of(r.measure)
-    q = (f"From {r.file}, what was the {what} for {r.area} in the year ending March {r.year}? "
+    q = (f"From {r.file}, sheet {r.sheet}, what was the {what} for {r.area} in the year ending March {r.year}? "
          f"Give the figure as shown in the workbook, with its unit.")
     ans = f"For {r.area} in the year ending March {r.year}, {r.file} shows {r.display}" + (f" ({what}, {unit})." if unit else f" ({what}).")
     el = [Element("value", "number", r.num, unit_alias(unit), tol=_tol(r.display), anchors=[_a(r)])]
@@ -121,7 +129,7 @@ def share_of_base(rng):
 
 
 def rank_regions(rng):
-    s = _pick_series(rng, regions_only=True)
+    s = _pick_series(rng, regions_only=True, all_regions=True)
     y = rng.choice(sorted(s.year.unique()))
     sy = s[(s.year == y) & s.area.isin(REGIONS)]
     hi = rng.random() < 0.5
@@ -163,12 +171,24 @@ def miles_km_trap(rng):
     sheet_mi = sheet_km.replace("_km", "_mi")
     k = km[km.sheet == sheet_km]
     mm = mi[mi.sheet == sheet_mi]
+    def totals_or_unique(series):
+        source, sheet = series.src.iloc[0], series.sheet.iloc[0]
+        frame = cells._cells(source)
+        frame = frame[frame.sheet == sheet]
+        has_types = frame[(frame.col == 2) & (frame.display.astype(str).str.strip().str.lower() == "service type")]
+        if not has_types.empty:
+            total_rows = set(frame[(frame.col == 2) & (frame.display.astype(str).str.strip().str.lower() == "total")].row)
+            series = series[series.cell.str.extract(r"(\d+)$", expand=False).astype(int).isin(total_rows)]
+        return series[~series.duplicated(["area", "year"], keep=False)]
+
+    k, mm = totals_or_unique(k), totals_or_unique(mm)
     j = k.merge(mm, on=["area", "year"], suffixes=("_k", "_m"))
     if j.empty:
-        return miles_km_trap(rng)
+        raise ValueError("no uniquely matched total mileage and kilometre cells")
     r = j.sample(1, random_state=rng.randint(0, 10**6)).iloc[0]
     q = (f"To get total bus distance for {r.area} in the year ending March {r.year}, someone added the vehicle miles "
-         f"({r.file_m}) to the vehicle kilometres ({r.file_k}). Is that valid, and what is the kilometre figure?")
+         f"({r.file_m}, sheet {r.sheet_m}) to the vehicle kilometres ({r.file_k}, sheet {r.sheet_k}). "
+         "Is that valid, and what is the kilometre figure?")
     ans = (f"No. The miles and kilometre workbooks are alternative representations of the same distance, not additional "
            f"activity, so they must not be added. The kilometre figure is {r.display_k} (millions of vehicle kilometres).")
     a_k = anchor(r.src_k, r.file_k, r.cell_k)

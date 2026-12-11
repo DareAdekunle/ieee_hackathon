@@ -17,6 +17,16 @@ from citytools.core import Evidence, ToolResult
 MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
 
 
+def _stop_fields(stops):
+    stops = stops.copy()
+    for column in ("location_type", "parent_station", "platform_code", "level_id"):
+        if column not in stops:
+            stops[column] = ""
+        else:
+            stops[column] = stops[column].fillna("")
+    return stops
+
+
 def _dates(text: str, default_year: int | None):
     out = []
     for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
@@ -44,7 +54,7 @@ def block(q, st) -> tuple[str, list]:
     text = f"{q.Question} {q.Context}"
     lines, evs = [], []
     try:
-        stops = f.t("stops")
+        stops = _stop_fields(f.t("stops"))
     except Exception:
         return "", []
     ql = str(q.Question).lower()
@@ -132,7 +142,7 @@ def block(q, st) -> tuple[str, list]:
                                  f"fastest without stairs: {b[0]} ({b[1]}, {b[3]} s).")
             rad = re.search(r"within (\d+)\s*(?:m|metres|meters)\b", ql)
             if rad:
-                near = f.nearest_stops(float(p["stop_lon"]), float(p["stop_lat"]), radius_m=float(rad.group(1)))
+                near = _stop_fields(f.nearest_stops(float(p["stop_lon"]), float(p["stop_lat"]), radius_m=float(rad.group(1))))
                 ltn = near.location_type.replace("", "0")
                 lines.append(f"- within {rad.group(1)} m of platform {pn}: {len(near)} location records; location_type {ltn.value_counts().to_dict()}; "
                              f"stop/platform rows {int((ltn == '0').sum())}, distinct parent_station among them "
