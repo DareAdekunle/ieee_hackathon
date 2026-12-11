@@ -101,7 +101,6 @@ def block(pack_id: str, question: str, max_chars: int = 3500) -> tuple[str, list
     for ident in ids:
         hs = [h for h in hits if h["id"] == ident]
         if not hs:
-            lines.append(f"- '{ident}': not found in any table or layer of this pack")
             continue
         for h in hs:
             kv = "; ".join(f"{k}={v}" for k, v in h["fields"].items())

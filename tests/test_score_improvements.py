@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from citytools.core import Evidence, ToolResult
-from evalkit import gen_bus
+from evalkit import gen_bus, scorer
 from qaloop import tools
 from qaloop.agent import (
     ENGLISH_REGIONS,
@@ -224,7 +224,8 @@ class DirectTemplatesTest(unittest.TestCase):
         e = build.load(Path("eval/sets"))
         r = e[e.template_id == "tpo.tree_distance"].iloc[0]
         result = agent.answer_question(r, None)
-        self.assertEqual(result["answer"], r.Answer)
+        self.assertIn("EPSG:27700", result["answer"])
+        self.assertEqual(scorer.score_answer(r.elements, result["answer"], result["evidence"])["score"], 1.0)
         self.assertEqual(len(result["evidence"]), 2)
 
     def test_lookup_rejects_sheet_without_unique_area_year(self):

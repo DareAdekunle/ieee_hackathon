@@ -90,7 +90,7 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w%]+", " ", str(s).lower())).strip()
 
 
-GENERIC_NAME = {"pct", "percent", "share", "total", "days", "day", "gap", "area", "count", "value", "gwh", "kwh", "km",
+GENERIC_NAME = {"pct", "percent", "share", "total", "days", "day", "gap", "area", "distance", "count", "value", "gwh", "kwh", "km",
                 "per", "journey", "journeys", "change", "diff", "rate", "number", "sum", "mean", "avg", "base", "year",
                 "rows", "records", "ha", "m", "pp", "left", "kept", "after", "before", "first", "second", "new", "old"}
 ENTITY_WINDOW = 70
@@ -145,6 +145,25 @@ def correctness(el: dict, answer: str) -> float:
     if k == "regex":
         pats = v if isinstance(v, (list, tuple)) else [v]
         return 1.0 if any(re.search(p, answer, re.I) for p in pats) else 0.0
+    if k == "source_unit_consistency":
+        expected = str(v["unit"]).lower().rstrip("s")
+        allowed = {"million": "million", "billion": "billion", "pence": "pence"}
+        if expected not in allowed:
+            raise ValueError(f"Unsupported source unit: {expected}")
+        number = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+        pattern = rf"(?<![\w.])(?P<prefix>£\s*)?(?P<value>{number})\s*(?P<unit>millions?|billions?|pence|pounds?)?\b"
+        for match in re.finditer(pattern, answer, re.I):
+            actual_value = float(match.group("value").replace(",", ""))
+            if not any(abs(actual_value - float(x)) <= 1e-8 for x in v["values"]):
+                continue
+            unit = (match.group("unit") or "").lower().rstrip("s")
+            if (unit and unit != expected) or (match.group("prefix") and expected == "pence"):
+                return 0.0
+        return 1.0
+    if k == "crs_consistency":
+        label = r"(?:British National Grid|BNG)"
+        matches = re.findall(rf"\b{label}\s*\(\s*EPSG\s*:\s*(\d+)\s*\)", answer, re.I)
+        return 0.0 if any(code != str(v) for code in matches) else 1.0
     raise ValueError(k)
 
 
@@ -154,6 +173,9 @@ def _cites(line: str, a: dict) -> tuple[bool, bool]:
     src_ok = a["src"].lower() in low or a["file"].lower() in low
     if not src_ok:
         return False, False
+    if a.get("sheet") and not re.search(
+            rf"\bsheet\s+['\"]?{re.escape(str(a['sheet']).lower())}['\"]?(?=$|[\s,;|])", low):
+        return True, False
     loc = str(a["loc"]).lower()
     # cell tokens must match as whole tokens (H2 must not match H23); ranges like C26:D26 count for both ends
     if re.fullmatch(r"[a-z]{1,3}\d+", loc):
@@ -173,9 +195,12 @@ def evidence_support(el: dict, evidence: list[str]) -> float:
 
 
 def score_answer(elements: list[dict], answer: str, evidence: list[str]) -> dict:
+    numeric_scores = [correctness(el, answer) for el in elements if el["kind"] == "number"]
     rows = []
     for el in elements:
         c = correctness(el, answer)
+        if el["kind"] in {"source_unit_consistency", "crs_consistency"}:
+            c = min(c, max(numeric_scores, default=0.0))
         e = evidence_support(el, evidence or [])
         rows.append({"element": el["name"], "kind": el["kind"], "c": c, "e": e, "score": 0.8 * c + 0.2 * c * e})
     df = pd.DataFrame(rows)

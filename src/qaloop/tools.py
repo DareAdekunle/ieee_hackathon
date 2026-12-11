@@ -762,19 +762,20 @@ def find_rows(st, source_id, column, value, exact=True, layer=None):
     sid, df = _frame(st, source_id, layer)
     if column not in df.columns:
         raise ToolError(f"column {column!r} not in {src_file(sid)}; columns: {list(df.columns)[:30]}")
-    s = df[column].astype(str)
-    hit = df[s == str(value)] if str(exact).lower() != "false" else df[s.str.contains(str(value), case=False, regex=False, na=False)]
-    loccol = "_line" if "_line" in hit.columns else "_fid" if "_fid" in hit.columns else None
+    s = df[column].astype("string")
+    hit = df[s.eq(str(value)).fillna(False)] if str(exact).lower() != "false" else df[s.str.contains(str(value), case=False, regex=False, na=False)]
+    loccol = next((name for name in ("_line", "_record", "_fid") if name in hit.columns), None)
     ev = []
     for _, r in hit.head(8).iterrows():
-        loc = f"{src_file(sid)}, " + (f"line {int(r['_line'])}, " if loccol == "_line" else "") + f"{column}={r[column]}"
+        kind = {"_line": "line", "_record": "record", "_fid": "feature"}
+        loc = f"{src_file(sid)}, " + (f"{kind[loccol]} {int(r[loccol])}, " if loccol else "") + f"{column}={r[column]}"
         ev.append(Evidence(sid, loc))
     show = hit.drop(columns=[c for c in ("geometry",) if c in hit.columns]).head(8)
     return ToolResult(len(hit), "rows", ev, data=show)
 
 
 @tool("count", "Count rows, optionally where column == value, or blank values of a column (blank=true). "
-      "distinct=true counts distinct values of the column.",
+      "distinct=true counts distinct non-null values of the column (including empty strings).",
       {"source_id": "str", "column": "str (optional)", "value": "str (optional)", "blank": "bool", "distinct": "bool",
        "layer": "str (optional)"},
       {"table", "gtfs", "json_records", "vector"})
@@ -783,13 +784,13 @@ def count(st, source_id, column=None, value=None, blank=False, distinct=False, l
     if column and column not in df.columns:
         raise ToolError(f"column {column!r} not in {src_file(sid)}")
     if column and str(blank).lower() == "true":
-        s = df[column].astype(str).str.strip()
-        n = int(s.isin(["", "None", "nan", "NULL", "null", "NaN"]).sum())
+        s = df[column].astype("string").str.strip()
+        n = int((s.isna() | s.isin(["", "None", "nan", "NULL", "null", "NaN"])).sum())
         desc = f"{column} blank"
     elif column and str(distinct).lower() == "true" and value is None:
-        n, desc = int(df[column].astype(str).nunique()), f"distinct {column}"
+        n, desc = int(df[column].astype("string").nunique(dropna=True)), f"distinct {column}"
     elif column and value is not None:
-        n, desc = int((df[column].astype(str) == str(value)).sum()), f"{column}={value}"
+        n, desc = int(df[column].astype("string").eq(str(value)).fillna(False).sum()), f"{column}={value}"
     else:
         n, desc = len(df), "all rows"
     return ToolResult(n, "rows", [Evidence(sid, f"{src_file(sid)}, {desc}", f"{n} rows")])
@@ -965,9 +966,11 @@ def _feed(st, source_id=None):
     feeds = gtfs.Feed.from_pack(st.pack_id)
     if source_id:
         sid = _src(st, source_id)
-        feeds = [f for f in feeds if any(v[1] == sid for v in f.members.values())] or feeds
+        feeds = [f for f in feeds if any(v[1] == sid for v in f.members.values())]
     if not feeds:
-        raise ToolError("no GTFS feed in this pack")
+        raise ToolError("no GTFS feed matches the requested source" if source_id else "no GTFS feed in this pack")
+    if len(feeds) > 1:
+        raise ToolError("multiple GTFS feeds match; specify a source identifying one feed")
     return feeds[0]
 
 
@@ -996,9 +999,9 @@ def gtfs_journey(st, from_stop_ids, to_stop_ids, date, depart_after="00:00:00", 
 @tool("gtfs_pathway", "Shortest station pathway traversal time (s). allowed_modes default [1,5,6,7] (no stairs/escalators); "
       "excluded_modes e.g. [5] to remove lifts.",
       {"from_ids": "list of str", "to_ids": "list of str", "allowed_modes": "list of int (optional)",
-       "excluded_modes": "list of int (optional)"}, {"gtfs"})
-def gtfs_pathway(st, from_ids, to_ids, allowed_modes=None, excluded_modes=None):
-    return _feed(st).pathway_route(from_ids, to_ids, allowed_modes=tuple(allowed_modes) if allowed_modes else (1, 5, 6, 7),
+       "excluded_modes": "list of int (optional)", "feed_source_id": "str (optional)"}, {"gtfs"})
+def gtfs_pathway(st, from_ids, to_ids, allowed_modes=None, excluded_modes=None, feed_source_id=None):
+    return _feed(st, feed_source_id).pathway_route(from_ids, to_ids, allowed_modes=tuple(allowed_modes) if allowed_modes else (1, 5, 6, 7),
                                    excluded_modes=tuple(excluded_modes or ()))
 
 
@@ -1012,8 +1015,8 @@ def ifc_count(st, source_id, ifc_type):
 @tool("bag_roofs", "3D BAG roof faces across the pack's pages with recorded slope/azimuth in inclusive ranges; returns 3D area "
       "(m²) and kWp for a coverage and Wp/m².",
       {"slope_min": "number", "slope_max": "number", "azimuth_min": "number", "azimuth_max": "number",
-       "coverage": "number (default 0.55)", "wp_per_m2": "number (default 200)"}, {"cityjson"})
-def bag_roofs(st, slope_min, slope_max, azimuth_min, azimuth_max, coverage=0.55, wp_per_m2=200):
+       "coverage": "number (required)", "wp_per_m2": "number (required)"}, {"cityjson"})
+def bag_roofs(st, slope_min, slope_max, azimuth_min, azimuth_max, coverage, wp_per_m2):
     from citytools import geometry3d
     ids = [s for s in st.source_ids if sources().loc[s, "family"] == "cityjson"]
     r = geometry3d.bag_roof_screen(ids, (float(slope_min), float(slope_max)), (float(azimuth_min), float(azimuth_max)),
@@ -1043,7 +1046,7 @@ def map_look(st, source_id, box, question, pad=200):
         flat += list(x) if isinstance(x, (list, tuple)) else [x]
     box = flat
     p = maps.crop(sid, [float(x) for x in box], pad=int(pad or 200))
-    msg = [{"role": "user", "content": f"This is a crop of a historical fire-insurance map sheet. {question} "
+    msg = [{"role": "user", "content": f"This is a crop of a source image. {question} "
                                           "Answer briefly and say what you see (text, numbers, colours, symbols)."}]
     out = st.llm.chat(msg, st.budget, purpose="vision", max_tokens=200, images=[p])
     return ToolResult(out.strip(), None, [Evidence(sid, f"{src_file(sid)}, pixel box {tuple(int(v) for v in box)}", "visual reading")],

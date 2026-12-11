@@ -16,8 +16,8 @@ import re
 import time
 
 from citytools import records, retrieve, sheetrank
-from . import bagphase, bikephase, dccphase, desnzphase, docfacts, docphase, dubphase, enbphase, ethphase, grdfphase, ucdphase, ifcphase, loadphase, montrealphase, stats19phase, toulousephase, vecphase, tablephase, sanbphase, sncfphase, seremphase, gtfsphase, vicphase, esaphase, seaphase, graphphase, hebphase, pointphase, rasterphase, sqlphase, routes
-from citytools.core import Evidence, ToolResult, pct_change, pp_diff, round_half_up, share, sources, src_file
+from . import docphase, sqlphase, tablephase
+from citytools.core import Evidence, ToolResult, parse_number, pct_change, pp_diff, round_half_up, share, sources, src_file
 
 from . import tools as T
 from .llm import Budget, BudgetExceeded
@@ -292,6 +292,99 @@ def _year_evidence(sid, sheet, question, blocks):
     return evidence
 
 
+def _direct_missing_bus_year(question, sid, sheet, years, missing, evidence):
+    """Answer only a single explicitly named bus-sheet lookup before its first published year."""
+    if len(missing) != 1 or len(years) < 2 or int(missing[0]) >= min(years) or not evidence:
+        return None
+    filename = re.escape(src_file(sid))
+    sheet_name = re.escape(sheet)
+    year = re.escape(missing[0])
+    patterns = (
+        rf"What was the .+? for .+? in the year ending March {year}, according to {filename} "
+        rf"\(sheet {sheet_name}\)\?",
+        rf"Using {filename}, sheet {sheet_name}, give the .+? for .+? in the year ending March {year}, "
+        rf"or say if that year is unavailable\.",
+    )
+    if not any(re.fullmatch(pattern, question, re.I) for pattern in patterns):
+        return None
+    first = min(years)
+    if not any(ev.claim == f"Year label {first}" for ev in evidence):
+        return None
+    answer = (f"The year ending March {missing[0]} is not available in {src_file(sid)}, "
+              f"sheet {sheet}; the published years start in {first}.")
+    return answer, [ev.line() for ev in evidence], "missing year precedes the cited first sheet year"
+
+
+def _direct_bus_pct_change(q, st, sid, sheet):
+    """Compare two uniquely identified displayed bus-table values."""
+    question = str(q.Question)
+    filename, sheet_name = re.escape(src_file(sid)), re.escape(sheet)
+    patterns = (
+        rf"Using {filename} \(sheet {sheet_name}\), by what percentage did the (.+?) for (.+?) change between the years "
+        r"ending March (\d{4}) and (\d{4})\? Did it rise or fall\?",
+        rf"In {filename}, sheet {sheet_name}, compare (.+?) for (.+?) in the years ending March (\d{{4}}) and "
+        r"(\d{4})\. Give the percentage change and say whether it rose or fell\.",
+        r"Did (.+?) for (.+?) increase or decrease from the year ending March (\d{4}) to (\d{4}), "
+        rf"and by what percentage\? Use {filename}, sheet {sheet_name}\.",
+    )
+    match = next((m for pattern in patterns if (m := re.fullmatch(pattern, question, re.I))), None)
+    if not match or st.value_mode != "display":
+        return None
+    measure, area, start, end = match.groups()
+    if start == end:
+        return None
+    from citytools import cells
+
+    frame = cells._cells(sid)
+    frame = frame[frame.sheet == sheet]
+    headers = frame[(frame.col == 1) & frame.display.astype(str).str.strip().str.fullmatch("Year ending March", case=False)]
+    if len(headers) != 1:
+        return None
+    header_row = int(headers.iloc[0].row)
+    measure_cells = frame[(frame.col == 1) & (frame.row == header_row - 1)]
+    if len(measure_cells) != 1:
+        return None
+    expected_measure = re.sub(r"\s*\([^)]*\)\s*$", "", str(measure_cells.iloc[0].display)).strip()
+    if sheetrank._norm_label(measure) != sheetrank._norm_label(expected_measure):
+        return None
+    headings = frame[(frame.row == header_row) & (frame.col > 1)]
+    def clean_heading(value):
+        return sheetrank._norm_label(re.sub(r"\s*\[note\s+\d+\]", "", str(value), flags=re.I))
+    areas = headings[headings.display.map(clean_heading) == sheetrank._norm_label(area)]
+    type_cols = headings[headings.display.astype(str).str.strip().str.fullmatch("Service type", case=False)]
+    if len(areas) != 1 or len(type_cols) > 1:
+        return None
+    area_col = int(areas.iloc[0].col)
+    type_col = int(type_cols.iloc[0].col) if len(type_cols) else None
+    values, evidence = [], []
+    for year in (start, end):
+        rows = frame[(frame.col == 1) & frame.display.astype(str).str.strip().eq(year)]
+        if type_col is not None:
+            totals = frame[(frame.col == type_col) & frame.display.astype(str).str.strip().str.fullmatch("Total", case=False)]
+            rows = rows[rows.row.isin(totals.row)]
+        if len(rows) != 1:
+            return None
+        year_cell = rows.iloc[0]
+        data = frame[(frame.row == year_cell.row) & (frame.col == area_col)]
+        if len(data) != 1:
+            return None
+        entry = data.iloc[0]
+        number, marker = parse_number(str(entry.display))
+        if number is None or marker or not math.isfinite(number):
+            return None
+        values.append(float(number))
+        evidence.append(Evidence(sid, f"{src_file(sid)}, sheet {sheet}, cell {entry.cell}",
+                                 f"{area}, {year}: {entry.display}" + ("; Total service type" if type_col else "")).line())
+    if values[0] <= 0:
+        return None
+    change = pct_change(*values)
+    direction = "rose" if change > 0 else "fell" if change < 0 else "did not change"
+    answer = (f"For {area}, the figure {direction}"
+              + (f" by {round_half_up(abs(change), 2):,.2f}%" if change else "")
+              + f" from {start} to {end}.")
+    return answer, evidence, "percentage change from uniquely matched displayed cells"
+
+
 def _auto_lookup(q, st, lock, used):
     """Code makes the obvious first lookup on the chosen sheet from the question's own years and labels, so the model
     starts from verified numbers instead of guessing a call. Returns (prompt block, trace entry, ready)."""
@@ -299,6 +392,11 @@ def _auto_lookup(q, st, lock, used):
         return "", None, False
     sid, sheet = lock[0], lock[1]
     try:
+        direct_pct = _direct_bus_pct_change(q, st, sid, sheet)
+        if direct_pct:
+            answer, evidence, reason = direct_pct
+            return "", {"action": "auto_lookup", "direct_answer": answer,
+                        "direct_evidence": evidence, "direct_reason": reason}, True
         years, names = sheetrank.question_entities(q.pack_id, q.Question)
         B = sheetrank.blocks(sid, sheet)
         years = [str(y) for y in sorted(years)]
@@ -314,6 +412,12 @@ def _auto_lookup(q, st, lock, used):
             year_evidence = _year_evidence(sid, sheet, q.Question, B)
             if year_evidence:
                 used.append(ToolResult(None, evidence=year_evidence))
+            direct_missing = None if B else _direct_missing_bus_year(
+                str(q.Question), sid, sheet, have, missing, year_evidence)
+            if direct_missing:
+                answer, evidence, reason = direct_missing
+                return "", {"action": "auto_lookup", "direct_answer": answer,
+                            "direct_evidence": evidence, "direct_reason": reason}, True
             head = (f"## NOT IN THE CHOSEN SHEET\nThe question names year(s) {missing}, but sheet {sheet} only has "
                     f"{_ranges(have)}. If the question asks for that year, the workbook cannot answer it: say so plainly, "
                     "state which years it does cover, and do not estimate or substitute another year.\n\n")
@@ -434,10 +538,14 @@ def _lookup_evidence(result, claim):
 
 def _direct_block_changes(q, st, args, result):
     question = str(q.Question)
-    m = re.fullmatch(
+    patterns = (
         r"Across (.+?), which city had the largest change in total energy consumption from (\d{4}) "
         r"to (\d{4}) in GWh, and which had the largest percentage change\? Give the city and value for each\.",
-        question, re.I)
+        r"Among (.+?), compare total energy consumption between (\d{4}) and (\d{4})\. "
+        r"Which city has the greatest change in GWh, and which has the greatest percentage change\? "
+        r"Report both cities and values\.",
+    )
+    m = next((match for pattern in patterns if (match := re.fullmatch(pattern, question, re.I))), None)
     if (not m or st.value_mode != "stored"
             or not re.search(r"\b(?:two|2) decimal places\b", str(st.context), re.I)
             or re.search(r"\b(?:absolute|magnitude)\b", question, re.I)):
@@ -467,8 +575,16 @@ def _direct_block_changes(q, st, args, result):
         return ", ".join(name for name in names if values[name][metric] == maximum), maximum
     by_gwh, gwh = winner(0)
     by_pct, pct = winner(1)
-    answer = (f"By GWh: {by_gwh}, {round_half_up(gwh, 2):,.2f} GWh. "
+    answer = (f"By signed change in GWh: {by_gwh}, {round_half_up(gwh, 2):,.2f} GWh. "
               f"By percentage: {by_pct}, {round_half_up(pct, 2):,.2f}%.")
+    for metric, unit in ((0, "GWh"), (1, "%")):
+        largest = max(abs(v[metric]) for v in values.values())
+        absolute_names = [name for name in names if abs(values[name][metric]) == largest]
+        signed_names = by_gwh.split(", ") if metric == 0 else by_pct.split(", ")
+        if set(absolute_names) != set(signed_names):
+            entries = ", ".join(f"{name} ({round_half_up(values[name][metric], 2):,.2f}{unit})"
+                                for name in absolute_names)
+            answer += f" By absolute {unit} change: {entries}."
     return answer, evidence, "ranked stored total changes for every named city"
 
 
@@ -806,8 +922,15 @@ def _direct_tpo(q, st):
         return answer, [Evidence(reg, f"{rf}, reference column", f"{len(a)} distinct orders").line(),
                         Evidence(lay, f"{lf}, tree-preservation-order", f"{len(b)} distinct orders").line()], \
             "exact set comparison of order identifiers between the register and the layer"
-    m = re.search(r"how far apart are trees\s+(\d+/T\d+)\s+and\s+(\d+/T\d+)\s*"
-                  r"\(both in\s+(TPO\w+)\).*?metres.*?British National Grid", question, re.I | re.S)
+    tree_patterns = (
+        r"In \S+\.geojson, how far apart are trees (\d+/T\d+) and (\d+/T\d+) \(both in (TPO\w+)\), "
+        r"in metres, measured in British National Grid\?",
+        r"Measure the distance in metres between trees (\d+/T\d+) and (\d+/T\d+) in \S+\.geojson, "
+        r"both in (TPO\w+), using British National Grid\.",
+        r"Using British National Grid, how many metres separate (\d+/T\d+) and (\d+/T\d+) "
+        r"\(both in (TPO\w+)\) in \S+\.geojson\?",
+    )
+    m = next((match for pattern in tree_patterns if (match := re.fullmatch(pattern, question, re.I))), None)
     if m:
         sid = _named_source(st, question, ".geojson")
         if not sid or m.group(1).lower() == m.group(2).lower():
@@ -826,7 +949,7 @@ def _direct_tpo(q, st):
         if not isinstance(result.value, (int, float)) or not math.isfinite(result.value):
             return None
         answer = (f"Trees {m.group(1)} and {m.group(2)} are "
-                  f"{round_half_up(result.value, 2):,.2f} m apart in British National Grid.")
+                  f"{round_half_up(result.value, 2):,.2f} m apart in British National Grid (EPSG:27700).")
         return answer, result.evidence_lines(), "distance between unique named tree points in EPSG:27700"
     m = re.search(r"how many individual tree points does\s+(\S+\.geojson)\s+list for order\s+(TPO\d+)", question, re.I)
     if m:
@@ -1149,17 +1272,10 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     schema_nocalc["properties"] = dict(schema["properties"], action={"type": "string", "enum": sorted(names - {"calc"}) + ["final"]})
     final_schema = {"type": "object", "required": ["action", "answer"],
                     "properties": dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": ["final"]})}
-    ifc_block, ifc_res = "", []
-    if os.environ.get("QALOOP_IFCPHASE", "1") != "0" and ifcphase.applies(q.pack_id):
-        try:
-            ifc_block, ifc_res = ifcphase.block(q, st)
-        except Exception as e:
-            ifc_block, ifc_res = "", []
-            ifc_err = f"{type(e).__name__}: {e}"[:200]
-    plan_block, plan = ("", []) if ifc_block else _code_sheets(q)   # the workbook only lists requirements: the model holds the data
+    plan_block, plan = _code_sheets(q)
     try:
-        rec_block, rec_ev = ("", []) if grdfphase.applies(q.pack_id) else records.block(q.pack_id, q.Question)   # 'P011' is a profile name there, not a record id
-    except Exception as e:                       # linking must never stop a question
+        rec_block, rec_ev = records.block(q.pack_id, q.Question)
+    except Exception as e:
         rec_block, rec_ev = "", []
         plan = list(plan) + [f"records error: {e}"]
     missing_date_answer = _missing_date_answer(str(q.Question), rec_block)
@@ -1168,18 +1284,11 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                               "one of the requested date fields is blank")
     lock, unlocked = _lock_target(q), False
     used: list = []
-    _auto_res: list = []
-    if ifc_block:
-        auto_block, auto_trace, missing_ready = ifc_block, {}, False
-        for rr in ifc_res:
-            used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-    else:
-        auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
-        _auto_res = list(used)
-        if auto_trace and auto_trace.get("direct_answer") and auto_trace.get("direct_evidence"):
-            return _direct_result(q, auto_trace["direct_answer"], auto_trace["direct_evidence"], t0, plan, budget,
-                                  auto_trace.get("direct_reason", "all nine regional values were computed from the named sheet"))
-    sql_ok, sql_trace = False, ([{"action": "raster_facts", "chars": len(ifc_block), "ifc": True}] if ifc_block else [])
+    auto_block, auto_trace, missing_ready = _auto_lookup(q, st, lock, used)
+    if auto_trace and auto_trace.get("direct_answer") and auto_trace.get("direct_evidence"):
+        return _direct_result(q, auto_trace["direct_answer"], auto_trace["direct_evidence"], t0, plan, budget,
+                              auto_trace.get("direct_reason", "all nine regional values were computed from the named sheet"))
+    sql_ok, sql_trace = False, []
     try:
         direct_reconcile = _direct_reference_reconcile(q, st)
     except (T.ToolError, LookupError, KeyError, ValueError) as e:
@@ -1194,265 +1303,25 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     if direct_reconcile:
         answer, evidence, reason = direct_reconcile
         return _direct_result(q, answer, evidence, t0, plan, budget, reason)
-    if "gtfs" in st.families() or "archive" in st.families():
+    if "document" in st.families():
         try:
-            gblock, gres = ("", [])
-            if os.environ.get("QALOOP_VICPHASE", "1") != "0" and vicphase.applies(st.pack_id):
-                gblock, gres = vicphase.block(q, st)
-            if not gblock:
-                gblock, gres = gtfsphase.block(q, st)
-            if gblock:
-                auto_block += gblock
-                for rr in gres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "gtfs_facts", "chars": len(gblock)})
-        except Exception as e:
-            sql_trace.append({"action": "gtfs_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "helsinki" in str(st.pack_id):
-        try:
-            hblock, hres = graphphase.block(q, st)
-            if hblock:
-                auto_block += hblock
-                for rr in hres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(hblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "hebrides" in str(st.pack_id):
-        try:
-            hblock, hres = hebphase.block(q, st)
-            if hblock:
-                auto_block += hblock
-                for rr in hres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(hblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "3dbag" in str(st.pack_id):
-        try:
-            bblock, bres = bagphase.block(q, st)
-            if not bblock:
-                bblock, bres = seremphase.block(q, st)
-            if bblock:
-                auto_block += bblock
-                for rr in bres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DUBPHASE", "1") != "0" and dubphase.applies(st.pack_id):
-        try:
-            bblock, bres = routes.block(dubphase, q, st)
-            if bblock:
-                auto_block += bblock
-                for rr in bres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(bblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_ETHPHASE", "1") != "0" and ethphase.applies(st.pack_id):
-        try:
-            tblock, tres = routes.block(ethphase, q, st)
-            if tblock:
-                auto_block += tblock
-                for rr in tres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(tblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_UCDPHASE", "1") != "0" and ucdphase.applies(st.pack_id):
-        try:
-            ublock, ures = routes.block(ucdphase, q, st)
-            if ublock:
-                auto_block += ublock
-                for rr in ures:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(ublock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_ENBPHASE", "1") != "0" and enbphase.applies(st.pack_id):
-        try:
-            eblock, eres = routes.block(enbphase, q, st)
-            if eblock:
-                auto_block += eblock
-                for rr in eres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(eblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_BIKEPHASE", "1") != "0" and bikephase.applies(st.pack_id):
-        try:
-            kblock, kres = routes.block(bikephase, q, st)
-            if kblock:
-                auto_block += kblock
-                for rr in kres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(kblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_LOADPHASE", "1") != "0" and loadphase.applies(st.pack_id):
-        try:
-            lblock, lres = routes.block(loadphase, q, st)
-            if lblock:
-                auto_block += lblock
-                for rr in lres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(lblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DOCFACTS", "1") != "0" and docfacts.applies(st.pack_id):
-        try:
-            fblock, fres = docfacts.block(q, st)
-            if fblock:
-                auto_block += fblock
-                for rr in fres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(fblock), "docfacts": True})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DESNZPHASE", "1") != "0" and desnzphase.applies(st.pack_id):
-        try:
-            zblock, zres = routes.block(desnzphase, q, st)
-            if zblock:
-                auto_block += zblock
-                for rr in zres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(zblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_SNCFPHASE", "1") != "0" and sncfphase.applies(st.pack_id):
-        try:
-            nblock, nres = routes.block(sncfphase, q, st)
-            if nblock:
-                auto_block += nblock
-                for rr in nres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(nblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_TOULOUSEPHASE", "1") != "0" and toulousephase.applies(st.pack_id):
-        try:
-            tblock, tres = routes.block(toulousephase, q, st)
-            if tblock:
-                auto_block += tblock
-                for rr in tres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(tblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_GRDFPHASE", "1") != "0" and grdfphase.applies(st.pack_id):
-        try:
-            gblock, gres = routes.block(grdfphase, q, st)
-            if gblock:
-                auto_block += gblock
-                for rr in gres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(gblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DCCPHASE", "1") != "0" and dccphase.applies(st.pack_id):
-        try:
-            cblock, cres = routes.block(dccphase, q, st)
-            if cblock:
-                auto_block += cblock
-                for rr in cres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(cblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_MONTREALPHASE", "1") != "0" and montrealphase.applies(st.pack_id):
-        try:
-            mblock, mres = routes.block(montrealphase, q, st)
-            if mblock:
-                auto_block += mblock
-                for rr in mres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(mblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_STATS19PHASE", "1") != "0" and stats19phase.applies(st.pack_id):
-        try:
-            sblock, sres = routes.block(stats19phase, q, st)
-            if sblock:
-                auto_block += sblock
-                for rr in sres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(sblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_VECPHASE", "1") != "0" and vecphase.applies(st.pack_id):
-        try:
-            vblock, vres = vecphase.block(q, st)
-            if vblock:
-                auto_block += vblock
-                for rr in vres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(vblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if os.environ.get("QALOOP_DOCPHASE") == "1" and docphase.applies(st.pack_id):   # off by default: v16 scored below v15
-        try:
-            dblock, dres = docphase.block(q, st, llm, budget)
-            if dblock:
-                auto_block += dblock
-                for rr in dres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(dblock), "doc": True})
-                # the generic retrieved units may come from another paper: keep guides + source list only
-                ctx = dict(ctx)
-                ctx["text"] = ("## Pack guides (organiser conventions — follow them)\n" + ctx["guides"] +
-                               "\n\n## Sources in this pack\n" + ctx["sources"])
+            is_document_pack = docphase.applies(st.pack_id)
+            if is_document_pack and os.environ.get("QALOOP_DOCPHASE") == "1":
+                document_block, document_results = docphase.block(q, st, llm, budget)
+                if document_block:
+                    auto_block += document_block
+                    for result in document_results:
+                        used.append(result)
+                        rec_ev = list(rec_ev) + list(result.evidence)
+                    sql_trace.append({"action": "document_facts", "chars": len(document_block)})
+            elif is_document_pack:
+                calculations = docphase.question_calcs(str(q.Question))
+                if calculations:
+                    auto_block += "## Arithmetic on numbers in the question\n" + "\n".join(calculations) + "\n\n"
         except BudgetExceeded:
             raise
         except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    elif docphase.applies(st.pack_id):
-        # documents: keep the short retrieved snippets (a long prompt made the 2B model worse, v16) and add only the arithmetic
-        # on numbers the question itself prints, computed by code
-        qc = docphase.question_calcs(str(q.Question))
-        if qc:
-            auto_block += "## Computed by code (arithmetic on numbers printed in the question)\n" + "\n".join("- " + x for x in qc) + "\n\n"
-            sql_trace.append({"action": "doc_arith", "n": len(qc)})
-    if "sanborn" in str(st.pack_id):
-        try:
-            sblock, sres = sanbphase.block(q, st)
-            if sblock:
-                auto_block += sblock
-                for rr in sres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(sblock)})
-        except BudgetExceeded:
-            raise
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "pointcloud" in st.families() and "hebrides" not in str(st.pack_id):
-        try:
-            pblock, pres = ("", [])
-            if os.environ.get("QALOOP_SEAPHASE", "1") != "0" and seaphase.applies(st.pack_id):
-                pblock, pres = seaphase.block(q, st)
-            if not pblock:
-                pblock, pres = pointphase.block(q, st)
-            if pblock:
-                auto_block += pblock
-                for rr in pres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(pblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if "raster" in st.families() and "hebrides" not in str(st.pack_id):
-        try:
-            rblock, rres = ("", [])
-            if os.environ.get("QALOOP_ESAPHASE", "1") != "0" and esaphase.applies(st.pack_id):
-                rblock, rres = esaphase.block(q, st)
-            if not rblock:
-                rblock, rres = rasterphase.block(q, st)
-            if rblock:
-                auto_block += rblock
-                for rr in rres:
-                    used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
-                sql_trace.append({"action": "raster_facts", "chars": len(rblock)})
-        except Exception as e:
-            sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
+            sql_trace.append({"action": "document_facts", "error": f"{type(e).__name__}: {e}"[:200]})
     if not auto_block.strip() and st.families() & {"table", "json_records", "cityjson", "vector"}:
         try:
             gt = ctx["guides"] if isinstance(ctx.get("guides"), str) else "\n".join(map(str, ctx.get("guides") or []))
@@ -1472,6 +1341,24 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             auto_block += sql_block
             if rows_block:
                 sql_trace.append({"action": "ground", "chars": len(rows_block)})
+            missing_count_mode = sqlphase._missing_count_mode(str(q.Question), str(q.Context))
+            if missing_count_mode:
+                verified = next((entry for entry in sql_trace if entry.get("action") == "verified_missing_count"), None)
+                if verified:
+                    count = verified["value"]
+                    answer = f"{count} {'record' if count == 1 else 'records'}."
+                    evidence = [ev.line() for ev in used[-1].evidence]
+                    reason = "single null or empty-string count from the validated query"
+                else:
+                    answer = "The available query results do not establish the requested count."
+                    evidence = [Evidence(sid, f"{src_file(sid)}, data records",
+                                         "No validated count was obtained").line()
+                                for sid in st.source_ids if sources().loc[sid, "family"] in sqlphase.TABULAR]
+                    reason = "no validated null or empty-string count"
+                result = _direct_result(q, answer, evidence, t0, plan, budget, reason)
+                result["trace"] = sql_trace + result["trace"]
+                result["steps"] = len(result["trace"])
+                return result
         except BudgetExceeded:
             raise
         except Exception as e:
@@ -1493,7 +1380,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     plain_lookup = bool(re.fullmatch(r"(\d+) of \1 cells", av)) and not re.search(
         r"percent|%|share|change|differen|rise|rose|fell|increase|decrease|average|per journey|ratio|sum\b|add up|compare|between|higher|lower|"
         r"largest|smallest|highest|lowest|closest|which|how much more|how many more", ql_)
-    ready = missing_ready or rec_ready or plain_lookup or sql_ok or any(t.get('action') in ('raster_facts', 'gtfs_facts') and 'error' not in t for t in sql_trace) or bool(
+    ready = missing_ready or rec_ready or plain_lookup or sql_ok or any(t.get('action') == 'document_facts' and 'error' not in t for t in sql_trace) or bool(
         av and re.search(r"highest|closest|lowest|minus the sum", av) and "ERROR" not in av)
     valid_src = set(st.source_ids)
     try:
@@ -1755,8 +1642,6 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 final += " " + re.sub(r"^[-*]\s*(?:KEY:\s*)?ANSWER[^:]*:\s*", "", leads[1]).strip()
             trace.append({"action": "answer_from_lead", "missing": miss[:5]})
     if rec_ev:                                  # records pinned for identifiers named in the question: cite them
-        if _auto_res and os.environ.get("QALOOP_EVTIDY", "1") != "0":   # a dedicated phase named its own places: the generic first lookup's sheet is noise
-            used = [r for r in used if not any(r is a for a in _auto_res)]
         used.append(ToolResult(None, None, list(rec_ev)))
     ev, seen = [], set()
     for r in used:

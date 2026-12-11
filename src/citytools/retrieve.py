@@ -22,9 +22,11 @@ import json
 import math
 import os
 import re
+import tempfile
 import unicodedata
 from collections import Counter
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -83,7 +85,7 @@ def _unit(source_id, kind, locator, text, title=None):
 
 
 def _text_units():
-    """Single-locator passages (see passages.py); falls back to the notebook-01 chunks if a file cannot be re-read."""
+    """Single-locator passages from the source, including OCR where required."""
     from . import passages
     out = []
     S = sources()
@@ -99,10 +101,8 @@ def _text_units():
                 raise ValueError("no text")
             for loc, txt in ps:
                 out.append(_unit(sid, kind, f"{r.Original_File}, {loc}", txt))
-        except Exception:
-            for line in open(p, encoding="utf-8"):
-                c = json.loads(line)
-                out.append(_unit(sid, "guide" if c.get("role") == "guide" else "text", f"{c['file']}, {c['locator']}", c["text"]))
+        except Exception as e:
+            raise RuntimeError(f"Unable to extract passages from {r.Original_File}: {e}") from e
     return out
 
 
@@ -182,15 +182,15 @@ def _value_units(sid, stem, path, member):
         return out
     for c in cols:
         try:
-            s = pd.read_parquet(path, columns=[c])[c].astype(str).str.strip()
+            s = pd.read_parquet(path, columns=[c])[c].astype("string").str.strip()
         except Exception:
             continue
-        vc = s[s != ""].value_counts()
+        vc = s[s.notna() & (s != "")].value_counts()
         if not 2 <= len(vc) <= MAX_DISTINCT:
             continue
         if vc.index.str.fullmatch(r"-?\d+(?:\.\d+)?").mean() > 0.9 and len(vc) > 12:       # numeric measure, not a category
             continue
-        txt = f"[{src_file(sid)}] column {c}: {len(vc)} distinct values with counts (blank/missing: {int((s == '').sum())}). " + \
+        txt = f"[{src_file(sid)}] column {c}: {len(vc)} distinct values with counts (blank/missing: {int((s.isna() | (s == '')).sum())}). " + \
               "; ".join(f"{v[:60]} ({n})" for v, n in vc.items())
         out.append(_unit(sid, "table_values", f"{member}{src_file(sid)}, column {c}", txt[:1800], title=f"{src_file(sid)} · {c}"))
     return out
@@ -240,17 +240,83 @@ def build_units() -> pd.DataFrame:
     return df
 
 
+def _index_fingerprint() -> str:
+    from . import preparation
+    from importlib.metadata import PackageNotFoundError, version
+    binary_fingerprint, file_hash = preparation.binary_fingerprint, preparation.file_hash
+    inputs = [catalog_dir() / "sources.parquet", catalog_dir() / "source_profile.parquet"]
+    processing_log = catalog_dir() / "processing_log.parquet"
+    catalogue = pd.read_parquet(catalog_dir() / "sources.parquet").set_index("Source_ID")
+    if not processing_log.exists():
+        raise RuntimeError("Processing log is missing; rerun notebook 01 before building the index")
+    if processing_log.exists():
+        log = pd.read_parquet(processing_log)
+        if (log["Source_ID"].duplicated().any() or set(log["Source_ID"]) != set(catalogue.index)
+                or not log["status"].isin(["ok", "cached", "on_demand", "error"]).all()):
+            raise RuntimeError("Processing log is incomplete; rerun notebook 01 before building the index")
+        failed = log[log["status"] == "error"]
+        if not failed.empty:
+            raise RuntimeError(f"Cannot build index: {len(failed)} source parses failed; see {processing_log}")
+        parser_version = preparation.parser_fingerprint(
+            data_dir().parent / "notebooks" / "01_data_pipeline.ipynb",
+            [Path(__file__).with_name(name) for name in ("preparation.py", "passages.py", "pdfocr.py")])
+        directories = {name: processed(name) for name in ("text", "tables", "cells", "vector", "archives")}
+        cache_dir = catalog_dir() / "parse_cache"
+        for item in log[log["status"].isin(["ok", "cached"])].itertuples():
+            if item.Source_ID not in catalogue.index:
+                raise RuntimeError(f"Parsed source {item.Source_ID} is missing from the catalogue; rerun notebook 01")
+            source = catalogue.loc[item.Source_ID]
+            outputs = preparation.managed_outputs(item.Source_ID, item.family, directories)
+            if not preparation.cache_valid(cache_dir / f"{item.Source_ID}.json",
+                                           data_dir() / "raw" / source.File, parser_version,
+                                           current_outputs=outputs):
+                raise RuntimeError(f"Parsed source {item.Source_ID} is missing or stale; rerun notebook 01")
+        inputs.append(processing_log)
+    for folder, pattern in (("text", "*.jsonl"), ("cells", "*.parquet"),
+                            ("tables", "*.parquet"), ("vector", "*.parquet")):
+        inputs.extend(sorted(processed(folder).glob(pattern)))
+    for path in sorted(processed("text").glob("*.jsonl")):
+        if path.stem in catalogue.index:
+            inputs.append(data_dir() / "raw" / catalogue.loc[path.stem, "File"])
+    inputs.extend(Path(__file__).with_name(name) for name in
+                  ("retrieve.py", "passages.py", "pdfocr.py", "preparation.py", "tables.py", "cells.py"))
+    digest = hashlib.sha256()
+    for path in inputs:
+        digest.update(str(path.resolve()).encode())
+        digest.update(file_hash(path).encode())
+    for package in ("pypdf", "rapidocr-onnxruntime", "pandas", "pyarrow"):
+        try:
+            installed = version(package)
+        except PackageNotFoundError:
+            installed = "missing"
+        digest.update(f"{package}={installed}\n".encode())
+    digest.update(binary_fingerprint("pdftoppm").encode())
+    return digest.hexdigest()
+
+
 def build_index(force: bool = False) -> pd.DataFrame:
-    """Build (or load) data/index/units.parquet."""
+    """Build or load an index whose inputs and output match its manifest."""
+    from .preparation import atomic_json, file_hash
     p = index_dir() / "units.parquet"
-    if p.exists() and not force:
-        return pd.read_parquet(p)
+    manifest = index_dir() / "units.manifest.json"
+    fingerprint = _index_fingerprint()
+    if p.exists() and manifest.exists() and not force:
+        try:
+            info = json.loads(manifest.read_text(encoding="utf-8"))
+            if info.get("input_sha256") == fingerprint and info.get("sha256") == file_hash(p):
+                return pd.read_parquet(p)
+        except (OSError, ValueError):
+            pass
     df = build_units()
-    df.to_parquet(p, index=False)
-    (index_dir() / "units.manifest.json").write_text(json.dumps(
-        {"units": len(df), "by_kind": df.kind.value_counts().to_dict(), "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
-         "rows_per_block": ROWS_PER_BLOCK}, indent=1))
+    with tempfile.TemporaryDirectory(prefix="index-", dir=index_dir()) as tmp:
+        staged = Path(tmp) / p.name
+        df.to_parquet(staged, index=False)
+        output_hash = file_hash(staged)
+        os.replace(staged, p)
+    atomic_json(manifest, {"units": len(df), "by_kind": df.kind.value_counts().to_dict(),
+                           "sha256": output_hash, "input_sha256": fingerprint, "rows_per_block": ROWS_PER_BLOCK})
     units.cache_clear(); _pack_bm25.cache_clear(); _priors_cached.cache_clear()
+    unit_embeddings.cache_clear()
     return df
 
 
@@ -392,7 +458,7 @@ def unit_embeddings() -> np.ndarray | None:
     if name is None:
         return None
     u = units()
-    key = hashlib.md5("".join(u.unit_id).encode()).hexdigest()[:10]
+    key = hashlib.sha256(json.dumps(list(zip(u.title, u.text)), ensure_ascii=False).encode()).hexdigest()[:16]
     p = index_dir() / f"emb_{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}_{key}.npy"
     if p.exists():
         return np.load(p)

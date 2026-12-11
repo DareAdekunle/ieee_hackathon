@@ -117,7 +117,7 @@ def bag_page_counters(source_id: str) -> dict:
             "features_in_array": len(d.get("features", [])), "crs": d["metadata"].get("metadata", {}).get("referenceSystem")}
 
 
-def bag_roof_screen(source_ids, slope=(15, 50), azimuth=(90, 180), coverage=0.55, wp_per_m2=200,
+def bag_roof_screen(source_ids, slope, azimuth, coverage, wp_per_m2,
                     slope_attr="b3_hellingshoek", az_attr="b3_azimut") -> ToolResult:
     """Hypothetical PV screen: roof faces with recorded slope and azimuth inside inclusive ranges.
 

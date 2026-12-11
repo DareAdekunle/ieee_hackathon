@@ -56,7 +56,9 @@ def tree_distance(rng):
     q = (f"In {src_file(src)}, how far apart are trees {a} and {b} (both in {order}), in metres, measured in British "
          f"National Grid?")
     ans = f"Trees {a} and {b} are {r2(d):,.2f} m apart in British National Grid."
-    el = [Element("distance_m", "number", r2(d), "m", 0.005, anchors=[anchor(src, src_file(src), a), anchor(src, src_file(src), b)])]
+    anchors = [anchor(src, src_file(src), a), anchor(src, src_file(src), b)]
+    el = [Element("distance_m", "number", r2(d), "m", 0.005, anchors=anchors),
+          Element("crs_consistency", "crs_consistency", "27700", anchors=anchors)]
     ev = [f"{src} | {src_file(src)}, reference={a} | point geometry", f"{src} | {src_file(src)}, reference={b} | point geometry"]
     return q, ans, ev, el, "spatial", [src], CONTEXT_GEOM
 

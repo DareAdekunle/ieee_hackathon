@@ -1,0 +1,28 @@
+{
+ "file": "eval_train_broad_20261213.parquet",
+ "rows": 54,
+ "sha256": "800d73689812c501c05e6dcf909d57e69f91f8431c6e4050beb0786526de2c32",
+ "seed": 20261213,
+ "generator_version": "evalkit-0.1.4",
+ "created_utc": "2026-12-11T11:31:01+00:00",
+ "built_from": "Train families only: dft-bus-2026, hsy-energy-2024, liverpool-tpo-2026",
+ "answers": "computed by citytools; no language model wrote any answer",
+ "by_domain": {
+  "transport": 18,
+  "buildings_energy": 18,
+  "urban_greenery": 18
+ },
+ "by_template": {
+  "bus.missing_year": 6,
+  "bus.pct_change": 6,
+  "bus.marker_trap": 6,
+  "hsy.largest_increase": 6,
+  "hsy.share_gap": 6,
+  "hsy.missing_year": 6,
+  "tpo.made_confirmed_days": 6,
+  "tpo.missing_confirmation": 6,
+  "tpo.tree_distance": 6
+ },
+ "selection": "Six different-seed cases per template, with two manual wording patterns per template.",
+ "independence": "Same Train sources and generator oracles as development sets; no independent dataset."
+}

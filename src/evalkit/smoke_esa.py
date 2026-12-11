@@ -1,6 +1,6 @@
 """EVALUATION-ONLY smoke set on Test sources (ESA WorldCover pack). Never use to train or tune a model.
 
-Reference values are computed by citytools.raster / geodesic tools (see qaloop.rasterphase) and rounded as the pack
+Reference values are computed by citytools.raster / geodesic tools and rounded as the pack
 Context says (areas 0.1 km², shares 0.01 pp). Because the agent's fact block uses the same functions, this set tests that
 the model reads and states the numbers correctly and cites the right files — NOT independent correctness of the maths.
 """

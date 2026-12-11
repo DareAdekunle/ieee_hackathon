@@ -11,6 +11,7 @@ Costs 2–4 model calls. Non-generative parts only: DuckDB, GeoPandas. Nothing i
 from __future__ import annotations
 
 import json
+import numbers
 import re
 
 import pandas as pd
@@ -26,8 +27,10 @@ SQL_SCHEMA = {"type": "object", "properties": {"thought": {"type": "string", "ma
 SYSTEM = """You write ONE read-only DuckDB SQL query that computes exactly what a question about city data needs.
 Rules:
 - Tables/views are listed below; use their exact names. Columns marked (NUMBER) are already numeric (blank cells are NULL):
-  never cast them or compare them with ''. Columns marked (text) are text (blank = ''); only cast those with TRY_CAST(col AS DOUBLE)
+  never cast them or compare them with ''. Text can contain NULL and empty strings separately; only cast text with TRY_CAST(col AS DOUBLE)
   when the card shows they hold numbers.
+- JSON null is tested with IS NULL. An empty string is tested with = ''. They are different values: do not combine
+  them unless the question explicitly asks for both. The strings 'None' and 'nan' are not NULL.
 - Compute the final quantities IN the query (COUNT, SUM, AVG, ratios, percentages, differences), as named columns, so
   nothing has to be calculated afterwards. Percentage change from A to B = (B - A) / A * 100.
 - When rows are asked for, SELECT the identifying columns and `_line` (CSV line) / `_record` / `_fid` so they can be cited.
@@ -53,28 +56,31 @@ import duckdb
 _NUM = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
-def _typed(df: pd.DataFrame) -> pd.DataFrame:
-    """Columns whose non-blank values are (almost) all plain numbers become DOUBLE (blank → NULL); others stay text.
+def _typed(df: pd.DataFrame, preserve_empty: bool = False) -> pd.DataFrame:
+    """Columns whose non-blank values are all plain numbers become DOUBLE (blank → NULL); others stay text.
     IDs with leading zeros and mixed columns (markers such as [z]) stay text, so nothing is silently changed."""
     out = df.copy()
     for c in df.columns:
         if c == "geometry" or pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]):
             continue
-        s_ = df[c].astype(str).str.strip()
-        nb = s_[(s_ != "") & (s_ != "None") & (s_ != "nan")]
+        s_ = df[c].astype("string").str.strip()
+        if preserve_empty and (s_ == "").fillna(False).any():
+            continue
+        nb = s_[s_.notna() & (s_ != "")]
         if len(nb) == 0:
             continue
         ok = nb.str.match(_NUM)
-        if ok.mean() >= 0.995:
+        if ok.all():
             out[c] = pd.to_numeric(s_.where(s_.str.match(_NUM)), errors="coerce")
-        elif nb.str.match(r"^-?\d+,\d+$").mean() >= 0.995 and (nb.str.extract(r",(\d+)$")[0].str.len() != 3).mean() >= 0.5:
+        elif nb.str.match(r"^-?\d+,\d+$").all() and (nb.str.extract(r",(\d+)$")[0].str.len() != 3).mean() >= 0.5:
             out[c] = pd.to_numeric(s_.str.replace(",", ".", regex=False).where(s_.str.match(r"^-?\d+,\d+$")), errors="coerce")  # decimal comma
     return out
 
 
 @lru_cache(maxsize=24)
 def _typed_table(stem: str) -> pd.DataFrame:
-    return _typed(tables.table(stem))
+    sid = stem.split("__", 1)[0]
+    return _typed(tables.table(stem), preserve_empty=sources().loc[sid, "family"] == "json_records")
 
 
 _NUMCOLS: set = set()
@@ -162,15 +168,18 @@ def _card(name: str, label: str, df: pd.DataFrame, max_cols: int = 45) -> str:
     cols = [c for c in df.columns if c != "geometry"]
     for c in (sorted(cols, key=lambda c: not c.startswith("_")))[:max_cols]:   # helper columns first: never truncated
         isnum = pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
-        s = df[c].astype("string").fillna("")          # pandas 3: astype(str) keeps NaN as a float, which crashed the card
-        nb = s[(s.str.strip() != "") & (s != "None") & (s != "nan")]
+        s = df[c].astype("string")
+        nb = s[s.notna() & (s.str.strip() != "")]
         nu = nb.nunique()
         if 0 < nu <= 12:
             ex = "values: " + " | ".join(repr(v[:30]) for v in sorted(map(str, nb.unique()))[:12])
         else:
             ex = "e.g. " + ", ".join(repr(v[:30]) for v in nb.drop_duplicates().head(3))
         qc = f'"{c}"' if not re.fullmatch(r"[a-z_][a-z0-9_]*", c) else c       # quote names with spaces/capitals
-        lines.append(f"- {qc}{' (NUMBER)' if isnum else ' (text)'}: {len(nb)} non-blank, {len(df) - len(nb)} blank/NULL, {nu} distinct; {ex}")
+        nulls = int(s.isna().sum())
+        empty = int((s.notna() & (s == "")).sum())
+        lines.append(f"- {qc}{' (NUMBER)' if isnum else ' (text)'}: {len(nb)} non-blank, "
+                     f"{nulls} NULL, {empty} empty strings, {nu} distinct; {ex}")
     return "\n".join(lines)
 
 
@@ -218,41 +227,107 @@ def _repair(q: str) -> str:
         q = re.sub(rf"(?i)\bfrom\s+[\"'`]?{re.escape(fn)}[\"'`]?", f"FROM {vn}", q)
         q = re.sub(rf"(?i)\bjoin\s+[\"'`]?{re.escape(fn)}[\"'`]?", f"JOIN {vn}", q)
 
-    def _blank(m):                                       # numeric column compared with '' → NULL test
-        col = m.group(1).strip('"')
-        if col in _NUMCOLS:
-            return f"{m.group(1)} IS {'NOT ' if m.group(2) in ('!=', '<>') else ''}NULL"
-        return m.group(0)
-    q = re.sub(r"(\"[^\"]+\"|\b\w+)\s*(!=|<>|=)\s*''(?!')", _blank, q)
-    # a share written as COUNT(*) FILTER (WHERE c) / COUNT(*) with the same c repeated in the outer WHERE is always 100 %
-    for m in re.finditer(r"(?is)FILTER\s*\(\s*WHERE\s+(.+?)\)\s*", q):
-        cond = m.group(1).strip().rstrip(";")
-        norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()
-        w = re.search(r"(?is)\bWHERE\s+(.+?)\s*(?:;|$)", q[m.end():])
-        if w and norm(w.group(1)) == norm(cond) and not re.search(r"(?i)\b(group by|order by|limit)\b", w.group(1)):
-            q = q[:m.end() + w.start()].rstrip() + (";" if q.rstrip().endswith(";") else "")
-            break
     return q
 
 
-def _drop_invented_filters(query: str, text: str) -> str:
-    """Remove top-level WHERE conjuncts `col = 'lit'` / `col IN (...)` whose literal appears nowhere in the question or
-    Context (a small model invents year/region/rating filters that silently change max, count and share answers)."""
-    m = re.search(r"(?is)\bWHERE\s+(.+?)(\s+(?:GROUP BY|ORDER BY|LIMIT|HAVING)\b.*|\s*;?\s*)$", query)
-    if not m or re.search(r"(?i)\b(select|or)\b|[()]\s*[^()]*\bor\b", m.group(1)):
+def _missing_count_mode(question: str, context: str) -> str | None:
+    """Recognize only single, explicit counts of nulls or empty strings."""
+    if not re.search(r"\bhow many\b", question, re.I) or question.count("?") > 1:
+        return None
+    if re.search(r"\b(?:compare|percentage|percent|share|ratio|list|which|why|explain|difference|distinct|unique)\b",
+                 question + " " + context, re.I):
+        return None
+    positive = re.split(r"\b(?:exclude|excluding|except|do not|don't|not counting)\b", question,
+                        maxsplit=1, flags=re.I)[0]
+    if re.search(r"\b(?:not|without|no|non[\s-]*null)\b", positive, re.I):
+        return None
+    if re.search(r"""(?i)(?:['"]null['"]|\bliteral\b|\bstring\s+null\b)""", positive):
+        return None
+    if re.search(r"\b(?:null|empty)\b", context, re.I) or re.search(r"(?<!\w)\d", context):
+        return None
+    null = bool(re.search(r"\bnulls?\b", positive, re.I))
+    empty = bool(re.search(r"\bempty strings?\b", positive, re.I))
+    if (null == empty or re.search(
+            r"\b(?:and|or|versus|vs|before|after|since|between|during|at least|first|last|top|bottom|"
+            r"each|per|group|breakdown|split|include)\b",
+            positive, re.I) or re.search(r"(?<![\w.])\d", positive)):
+        return None
+    return "null" if null else "empty"
+
+
+def _repair_missing_count(query: str, question: str, mode: str) -> str:
+    """Correct narrowly identifiable conflicts with explicitly excluded missing-value types."""
+    query = re.sub(r'(?is)^(\s*SELECT\s+)"?_record"?(\s+FROM\b)',
+                   r'\1COUNT(*)\2', query, count=1)
+    if not re.search(r"\b(?:exclude|excluding|except|do not|don't|not counting)\b", question, re.I):
         return query
-    low = text.lower()
-    keep, dropped = [], False
-    for c in re.split(r"(?i)\s+AND\s+", m.group(1)):
-        lits = re.findall(r"'([^']*)'", c)
-        if lits and re.match(r"(?is)^\s*(\"[^\"]+\"|\w+)\s*(=|!=|<>|IN\b)", c) and not any(l.lower() in low for l in lits):
-            dropped = True
+    field = r'(?P<field>"?[A-Za-z_]\w*"?)'
+    null = field + r"\s+IS\s+NULL"
+    empty = r"(?P=field)\s*=\s*''"
+    left = null + r"\s+OR\s+" + empty
+    right = field + r"\s*=\s*''\s+OR\s+(?P=field)\s+IS\s+NULL"
+    for expr in (left, right):
+        pattern = re.compile(r"(?is)(?P<wrapped>\(\s*)?" + expr + r"(?(wrapped)\s*\))")
+        match = pattern.search(query)
+        if not match:
             continue
-        keep.append(c)
-    if not dropped:
-        return query
-    head = query[:m.start()].rstrip()
-    return head + (" WHERE " + " AND ".join(keep) if keep else "") + (m.group(2) if m.group(2).strip() not in ("", ";") else "")
+        col = match.group("field")
+        if not re.search(rf"(?i)(?<!\w){re.escape(col.strip(chr(34)))}(?!\w)", question):
+            continue
+        suffix = query[match.end():].strip().rstrip(";").strip()
+        prefix = query[:match.start()].strip()
+        if not match.group("wrapped") and (not re.search(r"(?i)\bWHERE\s*$", prefix) or suffix):
+            continue
+        predicate = f"{col} IS NULL" if mode == "null" else f"{col} = ''"
+        query = query[:match.start()] + predicate + query[match.end():]
+        break
+    if mode == "null":
+        pattern = re.compile(r'(?i)(?P<field>"?[A-Za-z_]\w*"?)\s+IS\s+NULL\s+AND\s+'
+                             r"(?P=field)\s*(?:!=|<>)\s*'(?P<literal>[^']+)'")
+        match = pattern.search(query)
+        if match and match.group("literal").casefold() in question.casefold() and re.search(
+                rf"(?i)(?<!\w){re.escape(match.group('field').strip(chr(34)))}(?!\w)", question):
+            query = query[:match.start()] + f"{match.group('field')} IS NULL" + query[match.end():]
+    return query
+
+
+def _validate_missing_count(query: str, question: str, context: str, mode: str, views: dict) -> None:
+    """Reject ambiguous SQL instead of conflating empty strings and SQL NULL."""
+    if not re.match(r"(?is)^\s*select\s+count\s*\(\s*(?:\*|1)\s*\)", query):
+        raise ValueError("This question requests one count; use SELECT COUNT(*) with the requested filters.")
+    if re.search(r"(?i)\b(?:join|union|group\s+by|having|limit|or)\b", query):
+        raise ValueError("Use one filtered COUNT without OR, joins, grouping or a limit for this simple question.")
+    m = re.search(r"(?is)\bwhere\b(.*?)(?:\border\s+by\b|;|$)", query)
+    if not m:
+        raise ValueError("The requested null or empty-string condition is missing.")
+    where = m.group(1)
+    predicate = (r'(?<!\w)"?([A-Za-z_]\w*)"?\s+IS\s+NULL\b' if mode == "null"
+                 else r'(?<!\w)"?([A-Za-z_]\w*)"?\s*=\s*\'\'')
+    matches = re.findall(predicate, where, flags=re.I)
+    if len(matches) != 1 or not re.search(rf"(?i)(?<!\w){re.escape(matches[0])}(?!\w)", question):
+        operator = "IS NULL" if mode == "null" else "= ''"
+        raise ValueError(f"Filter the column named in the question for {operator}.")
+    field = matches[0]
+    if len(re.findall(rf"(?i)(?<!\w){re.escape(field)}(?!\w)", where)) != 1:
+        raise ValueError("Do not add another condition on the null or empty-string column.")
+    for literal in re.findall(r"'((?:''|[^'])*)'", where):
+        if literal and literal.replace("''", "'").casefold() not in (question + " " + context).casefold():
+            raise ValueError(f"Filter value {literal!r} is not stated in the question or context.")
+    for view in re.findall(r"\b(?:tbl|vec)_[A-Za-z0-9_]+\b", query):
+        if view not in views:
+            continue
+        columns = pcon().execute(f"DESCRIBE {view}").df()["column_name"]
+        for column in columns:
+            if column.startswith("_") or column.casefold() == field.casefold():
+                continue
+            named = re.search(rf"(?i)(?<!\w){re.escape(column)}(?!\w)", question)
+            filtered = re.search(rf"(?i)(?<!\w){re.escape(column)}(?!\w)", where)
+            if named and not filtered:
+                raise ValueError(f"The question names {column!r}; include its requested filter.")
+    if mode == "null" and re.search(r"=\s*''", where):
+        raise ValueError("An empty string is not NULL; do not include it in this count.")
+    if mode == "empty" and re.search(r"\bIS\s+NULL\b", where, re.I):
+        raise ValueError("NULL is not an empty string; do not include it in this count.")
 
 
 def _rewire(stmt: str, err: str, views: dict) -> str | None:
@@ -332,14 +407,14 @@ def _result_evidence(df: pd.DataFrame, used: set, views: dict, query: str) -> li
     ev = []
     srcs = sorted({views[u] for u in used if u in views} | {views[v] for v in views if any(u.startswith(v) for u in used)})
     loc = next((c for c in ("_line", "_record", "_fid") if c in df.columns), None)
-    if loc and len(df):
+    if loc and len(df) and len(srcs) == 1:
         sid = srcs[0] if srcs else None
         for _, r in df.head(6).iterrows():
             if sid:
                 key = {"_line": "line", "_record": "record", "_fid": "feature"}[loc]
                 ev.append(Evidence(sid, f"{src_file(sid)}, {key} {r[loc]}", "row returned by the query"))
     for s in srcs:
-        ev.append(Evidence(s, f"{src_file(s)}, query result", re.sub(r"\s+", " ", query)[:110]))
+        ev.append(Evidence(s, f"{src_file(s)}, query result", re.sub(r"\s+", " ", query)))
     return ev
 
 
@@ -369,6 +444,7 @@ def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4
             + (rows_block[:2500] + "\n" if rows_block else "") + f"TABLES:\n{card_txt}\n\nWrite the query.")
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
     blocks, calls, errors, successes = [], 0, 0, 0
+    missing_count_mode = _missing_count_mode(str(q.Question), str(q.Context))
     while calls < max_calls and budget.calls_left > 3 and budget.tokens_left > 2500:
         calls += 1
         try:
@@ -385,29 +461,40 @@ def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4
         msgs.append({"role": "assistant", "content": json.dumps(act, ensure_ascii=False)})
         if not query:
             break
+        model_query = query
         try:
             stmts = [x.strip() for x in re.split(r";\s*(?=\n|\s*(?:select|with)\b)", query, flags=re.I) if x.strip()][:3]
-            frames, used_views = [], set()
+            if missing_count_mode and len(stmts) != 1:
+                raise ValueError("This question requests one count; write exactly one SELECT.")
+            frames, used_views, executed = [], set(), []
             for stmt in stmts:
-                stmt, uv = _check(stmt, views)
-                used_views |= uv
-                stmt = _drop_invented_filters(_repair(stmt), f"{q.Question} {q.Context}")
+                stmt = _repair(stmt)
+                if missing_count_mode:
+                    stmt = _repair_missing_count(stmt, str(q.Question), missing_count_mode)
+                stmt, _ = _check(stmt, views)
+                if missing_count_mode:
+                    _validate_missing_count(stmt, str(q.Question), str(q.Context), missing_count_mode, views)
                 try:
-                    frames.append(_exec(stmt))
+                    frame = _exec(stmt)
                 except Exception as e1:
                     alt = _rewire(stmt, str(e1), views)
                     if not alt and "GROUP BY" in str(e1):
                         alt = _strip_loc(stmt)
                     if not alt:
                         raise
-                    frames.append(_exec(alt))
-                    used_views |= set(re.findall(r"\b((?:tbl|vec)_[A-Za-z0-9_]+)", alt))
-            query = "; ".join(stmts)
+                    stmt, _ = _check(alt, views)
+                    if missing_count_mode:
+                        _validate_missing_count(stmt, str(q.Question), str(q.Context), missing_count_mode, views)
+                    frame = _exec(stmt)
+                frames.append(frame)
+                executed.append(stmt)
+                used_views |= set(re.findall(r"\b((?:tbl|vec)_[A-Za-z0-9_]+)", stmt))
+            query = "; ".join(executed)
             df = frames[0] if len(frames) == 1 else pd.concat(
                 [f.add_prefix(f"q{i}_") if len(f.columns) > 1 else f for i, f in enumerate(frames, 1)], axis=1)
         except Exception as e:
             errors += 1
-            trace.append({"action": "sql", "sql": query[:300], "error": str(e)[:200]})
+            trace.append({"action": "sql", "sql": query, "error": str(e)[:200]})
             if errors >= 3:
                 break
             msgs.append({"role": "user", "content": f"That query failed: {str(e)[:300]}\nFix it and return the corrected JSON."})
@@ -440,7 +527,13 @@ def run(q, st, llm, budget, used: list, guide_text: str = "", max_calls: int = 4
         r = ToolResult(val, None, _result_evidence(df, used_views, views, query), data=df.head(15))
         st.results.append(r); used.append(r)
         blocks.append(f"[{n}] Query: {re.sub(chr(10), ' ', query)[:400]}\nResult:\n{text}")
-        trace.append({"action": "sql", "sql": query[:300], "value": str(val)[:200], "rows": len(df)})
+        entry = {"action": "sql", "sql": query, "value": str(val)[:200], "rows": len(df)}
+        if model_query != query:
+            entry["model_sql"] = model_query
+        trace.append(entry)
+        if missing_count_mode and df.shape == (1, 1) and isinstance(val, numbers.Real) and float(val).is_integer():
+            trace.append({"action": "verified_missing_count", "value": int(val)})
+            break
         if successes >= 2:
             break
         msgs.append({"role": "user", "content": f"Result:\n{text[:1500]}\n\nDoes this answer EVERY part of the question? If a part "
@@ -458,7 +551,7 @@ _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "augu
 
 
 def entities(question: str, context: str = "") -> list[str]:
-    """Strings worth looking up in the data: quoted text, identifiers (MT_162, TPO453, 607), place/building names, dates."""
+    """Strings worth looking up in the data: quoted text, identifiers, place names and dates."""
     txt = f"{question}"
     out: list[str] = []
     for m in re.finditer(r"['\"“‘]([^'\"”’]{2,60})['\"”’]", txt):

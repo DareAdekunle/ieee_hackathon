@@ -1,13 +1,12 @@
 """Single-locator passages for retrieval.
 
-The notebook-01 chunks (`processed/text/*.jsonl`) are ~1500 characters and may span two pages
-('page 12 to page 13'), so a retrieved chunk cannot be cited precisely. Here the raw document is re-read and cut so that
-**every passage has exactly one locator**: one PDF page, one DOCX section/paragraph run, one HTML section, one line block.
+The notebook and retrieval share these extractors so that **every passage has exactly one locator**:
+one PDF page, OCR pixel box, DOCX section/paragraph run, HTML section, line block, or JSON pointer.
 Long locators are split at paragraph/sentence boundaries into passages of ≤ MAX_CHARS with a small overlap, and the
 locator stays the same ('page 12'), so the evidence line is always exact.
 
 Same extractors and locator wording as notebook 01 (PDF `page N`, DOCX `section '…', paragraph N`, HTML `section '…'`,
-text/JSON/XML `lines a-b ('heading')`). Non-generative; no model involved.
+text/XML `lines a-b ('heading')`, JSON pointers). Non-generative; no model involved.
 """
 from __future__ import annotations
 
@@ -17,9 +16,6 @@ from pathlib import Path
 
 MAX_CHARS = 900
 OVERLAP = 120
-MIN_CHARS = 40
-
-
 def _read_text(p) -> str:
     raw = Path(p).read_bytes()
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
@@ -31,8 +27,9 @@ def _read_text(p) -> str:
 
 
 def units_pdf(p):
-    from pypdf import PdfReader
-    return [(f"page {i}", pg.extract_text() or "") for i, pg in enumerate(PdfReader(p).pages, 1)]
+    from .core import processed
+    from .pdfocr import pdf_units
+    return pdf_units(p, cache_dir=processed("pdf_ocr"))
 
 
 def units_docx(p):
@@ -80,10 +77,30 @@ def units_lines(p, block=40, text=None):
 
 def units_json(p):
     try:
-        txt = json.dumps(json.loads(_read_text(p)), indent=1, ensure_ascii=False)
-    except Exception:
-        txt = _read_text(p)
-    return units_lines(p, text=txt)
+        root = json.loads(_read_text(p))
+    except json.JSONDecodeError:
+        return units_lines(p)
+    units = []
+
+    def walk(value, pointer):
+        if isinstance(value, dict):
+            scalars = {k: v for k, v in value.items() if not isinstance(v, (dict, list))}
+            if scalars or not value:
+                loc = f"JSON pointer {pointer}" if pointer else 'JSON pointer "" (document root)'
+                units.append((loc, json.dumps(scalars, ensure_ascii=False)))
+            for key, child in value.items():
+                if isinstance(child, (dict, list)):
+                    part = str(key).replace("~", "~0").replace("/", "~1")
+                    walk(child, pointer + "/" + part)
+        elif isinstance(value, list):
+            for i, child in enumerate(value):
+                walk(child, pointer + "/" + str(i))
+        else:
+            loc = f"JSON pointer {pointer}" if pointer else 'JSON pointer "" (document root)'
+            units.append((loc, json.dumps(value, ensure_ascii=False)))
+
+    walk(root, "")
+    return units
 
 
 EXTRACTORS = {"pdf": units_pdf, "docx": units_docx, "html": units_html, "json": units_json}
@@ -134,6 +151,5 @@ def passages(path, ext) -> list[tuple[str, str]]:
     out = []
     for loc, text in merged:
         for piece in _split(text):
-            if len(piece) >= MIN_CHARS or len(merged) == 1:
-                out.append((loc, piece))
+            out.append((loc, piece))
     return out

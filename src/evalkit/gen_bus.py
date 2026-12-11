@@ -84,8 +84,26 @@ def lookup_value(rng):
 
 def pct_change_years(rng):
     s = _pick_series(rng)
+    frame = cells._cells(s.src.iloc[0])
+    frame = frame[frame.sheet == s.sheet.iloc[0]]
+    head = frame[(frame.col == 1) & frame.display.astype(str).str.strip().str.fullmatch("Year ending March", case=False)]
+    if len(head) != 1:
+        raise LookupError("ambiguous year header")
+    headers = frame[frame.row == head.iloc[0].row]
+    types = headers[headers.display.astype(str).str.strip().str.fullmatch("Service type", case=False)]
+    if len(types) > 1:
+        raise LookupError("ambiguous service type column")
+    if len(types) == 1:
+        col = int(types.iloc[0].col)
+        total_rows = frame[(frame.col == col) & frame.display.astype(str).str.strip().str.fullmatch("Total", case=False)].row
+        s = s[s.cell.astype(str).str.extract(r"(\d+)$")[0].astype(int).isin(set(total_rows))]
+    if s.empty:
+        raise LookupError("no Total service series")
     area = rng.choice(sorted(s.area.unique()))
     sa = s[s.area == area]
+    sa = sa[~sa.duplicated("year", keep=False)]
+    if sa.year.nunique() < 2:
+        raise LookupError("fewer than two unambiguous years")
     y1, y2 = sorted(rng.sample(sorted(sa.year.unique()), 2))
     a, b = sa[sa.year == y1].iloc[0], sa[sa.year == y2].iloc[0]
     what, unit = unit_of(a.measure)
@@ -99,6 +117,8 @@ def pct_change_years(rng):
           Element("direction", "text", direction, aliases=[{"rose": "increase", "fell": "decrease"}.get(direction, direction),
                                                           {"rose": "rose", "fell": "fell"}.get(direction, direction),
                                                           {"rose": "grew", "fell": "declined"}.get(direction, direction)],
+                  anchors=[_a(a), _a(b)]),
+          Element("source_units", "source_unit_consistency", {"values": [float(a.num), float(b.num)], "unit": unit},
                   anchors=[_a(a), _a(b)])]
     return q, ans, [_ev(a), _ev(b)], el, "calc", [a.src]
 
@@ -225,13 +245,24 @@ def missing_year(rng):
     what, _ = unit_of(s.measure.iloc[0])
     f, sh = s.file.iloc[0], s.sheet.iloc[0]
     first_row = s[(s.area == area) & (s.year == first)].iloc[0]
+    frame = cells._cells(first_row.src)
+    labels = frame[(frame.sheet == sh) & (frame.col == 1)].copy()
+    labels = labels[labels.display.astype(str).str.strip().str.fullmatch(r"(?:19|20)\d{2}")]
+    labels = labels.sort_values("row")
+    if (labels.empty or int(str(labels.iloc[0].display).strip()) != first
+            or min(int(str(value).strip()) for value in labels.display) != first):
+        raise LookupError("first numeric series year does not match the first published year label")
+    first_label, last_label = labels.iloc[0], labels.iloc[-1]
+    year_anchor = anchor(first_row.src, f, first_label.cell, sheet=sh)
     q = f"What was the {what} for {area} in the year ending March {y}, according to {f} (sheet {sh})?"
     ans = (f"The workbook cannot answer this: sheet {sh} starts in the year ending March {first}, so there is no "
            f"figure for {y}.")
     el = [Element("insufficient", "regex", [r"cannot|can't|not (available|included|covered|in the)|no (figure|data|value)|starts? in|begins?",
-                                              r"insufficient|does not (contain|include|cover)"], anchors=[_a(first_row)]),
-          Element("first_year", "number", first, None, 0, anchors=[_a(first_row)])]
-    return q, ans, [_ev(first_row, f"first year shown: {first}")], el, "trap", [first_row.src]
+                                              r"insufficient|does not (contain|include|cover)"], anchors=[year_anchor]),
+          Element("first_year", "number", first, None, 0, anchors=[year_anchor])]
+    ev = [f"{first_row.src} | {f}, sheet {sh}, cells {first_label.cell}:{last_label.cell} | published year labels",
+          f"{first_row.src} | {f}, sheet {sh}, cell {first_label.cell} | first year shown: {first}"]
+    return q, ans, ev, el, "trap", [first_row.src]
 
 
 def unit_alias(unit: str):

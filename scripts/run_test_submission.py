@@ -48,14 +48,20 @@ def main():
     info = model.info()
     if not isinstance(info["parameter_count"], int) or info["parameter_count"] > 3_000_000_000:
         raise RuntimeError("Cannot verify that the model has at most 3 billion parameters.")
-    setting_names = (
-        "QALOOP_EVTIDY", "QALOOP_IFCPHASE", "QALOOP_VICPHASE", "QALOOP_DUBPHASE", "QALOOP_ETHPHASE",
+    retired_settings = (
+        "QALOOP_IFCPHASE", "QALOOP_VICPHASE", "QALOOP_DUBPHASE", "QALOOP_ETHPHASE",
         "QALOOP_UCDPHASE", "QALOOP_ENBPHASE", "QALOOP_BIKEPHASE", "QALOOP_LOADPHASE", "QALOOP_DOCFACTS",
         "QALOOP_DESNZPHASE", "QALOOP_SNCFPHASE", "QALOOP_TOULOUSEPHASE", "QALOOP_GRDFPHASE",
         "QALOOP_DCCPHASE", "QALOOP_MONTREALPHASE", "QALOOP_STATS19PHASE", "QALOOP_VECPHASE",
-        "QALOOP_DOCPHASE", "QALOOP_SEAPHASE", "QALOOP_ESAPHASE", "QALOOP_TABLEPHASE", "QALOOP_THINK",
-        "QALOOP_BESTOFK", "QALOOP_VERIFY", "QALOOP_LEADCHECK", "QALOOP_INTENT", "QALOOP_INTENT_K",
-        "QALOOP_INTENT_MARGIN", "QALOOP_INTENT_MIN", "QALOOP_QNORM", "CITYTOOLS_RETRIEVAL_MODE",
+        "QALOOP_SEAPHASE", "QALOOP_ESAPHASE", "QALOOP_INTENT", "QALOOP_INTENT_K",
+        "QALOOP_INTENT_MARGIN", "QALOOP_INTENT_MIN", "QALOOP_QNORM",
+    )
+    retired = [name for name in retired_settings if name in os.environ]
+    if retired:
+        raise RuntimeError("Removed question-specific settings must be unset: " + ", ".join(retired))
+    setting_names = (
+        "QALOOP_EVTIDY", "QALOOP_DOCPHASE", "QALOOP_TABLEPHASE", "QALOOP_THINK",
+        "QALOOP_BESTOFK", "QALOOP_VERIFY", "QALOOP_LEADCHECK", "CITYTOOLS_RETRIEVAL_MODE",
         "CITYTOOLS_EMBED_MODEL", "CITYTOOLS_EMBED_BACKEND", "CITYTOOLS_OLLAMA_EMBED",
         "CITYTOOLS_SHEETRANK", "CITYTOOLS_RERANKER",
     )

@@ -1,10 +1,6 @@
-"""Code-made facts for document packs (papers and reports: PVGIS status report, Kenya road safety, PLOS papers).
+"""Source-derived document retrieval and calculation.
 
-What goes wrong with generic retrieval on these packs: (1) a pack holds several papers and the 900-character passages came
-from the wrong one ("no data found"); (2) tables survive only in the PDF text and a snippet cuts them; (3) the 2B model
-does the arithmetic itself and gets it wrong (819 vs 1 billion -> "-19%").
-
-So: code picks the paper (idf over the pack's papers, names in the question), ranks PDF pages and sentences, shows the best
+Code picks the paper (idf over the pack's papers, names in the question), ranks PDF pages and sentences, shows the best
 pages in full plus the most relevant sentences with their physical page numbers; one model call may then propose the
 calculations the question asks for (operands copied from the text; code checks every operand is printed in the question or
 the excerpts) and code does the arithmetic. No generative model is used beyond the one allowed model.
@@ -81,7 +77,7 @@ def _toks(text: str) -> list[str]:
 
 
 def _w(t: str) -> float:
-    """Numbers (50.4, 1914) are far more discriminative than words."""
+    """Weight numeric tokens more heavily than words."""
     return 2.0 if re.search(r"\d", t) and len(t) >= 3 else 1.0
 
 
@@ -293,7 +289,7 @@ _NUM = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
 
 
 def question_calcs(question: str) -> list[str]:
-    """Arithmetic on numbers the QUESTION itself prints (no model): 'from 69% to 54%', '125 of its 255', 'X% and Y%'."""
+    """Calculate candidate arithmetic from numbers explicitly printed in a question."""
     q = question.replace("\u2019", "'")
     out = []
     num = lambda s: float(s.replace(",", ""))
@@ -301,8 +297,10 @@ def question_calcs(question: str) -> list[str]:
     m = re.search(rf"{_NUM}\s*%\s*(?:to|->|→)\s*{_NUM}\s*%", q)
     if m:
         a, b = num(m.group(1)), num(m.group(2))
-        out.append(f"{_fmt(a)}% to {_fmt(b)}%: change = {_fmt(round_half_up(b - a, 2))} percentage points; "
-                   f"relative change = ({_fmt(b)} - {_fmt(a)}) / {_fmt(a)} x 100 = {round_half_up((b - a) / a * 100, 2):,.2f}%")
+        line = f"{_fmt(a)}% to {_fmt(b)}%: change = {_fmt(round_half_up(b - a, 2))} percentage points"
+        if a:
+            line += f"; relative change = ({_fmt(b)} - {_fmt(a)}) / {_fmt(a)} x 100 = {round_half_up((b - a) / a * 100, 2):,.2f}%"
+        out.append(line)
     # N of (its|the|these)? M noun -> share and remainder
     m = re.search(rf"\b{_NUM}\s+of\s+(?:its|the|these|those|our|all)?\s*{_NUM}\b", q)
     if m:
@@ -317,7 +315,7 @@ def question_calcs(question: str) -> list[str]:
         out.append(f"{_fmt(a)}% and {_fmt(b)}%: gap = |{_fmt(a)} - {_fmt(b)}| = {round_half_up(abs(a - b), 2):,.2f} percentage points")
     # N and M (counts) in a 'can I add / combine / total' question -> sum
     m = re.search(rf"{_NUM}\s+[A-Za-z][\w ]{{0,40}}?\s+and\s+{_NUM}\s+[A-Za-z]", q)
-    if m and re.search(r"add|combin|total|sum|together|45,000|put", q, re.I) and not re.search("%", m.group(0)):
+    if m and re.search(r"add|combin|total|sum|together|put", q, re.I) and not re.search("%", m.group(0)):
         a, b = num(m.group(1)), num(m.group(2))
         out.append(f"{_fmt(a)} + {_fmt(b)} = {_fmt(a + b)}")
     return out

@@ -1,6 +1,7 @@
 # Architecture
 
-Status as of 2026-11-28. Public score 0.4730 (v15). Rules and decision history live in [AGENTS.md](AGENTS.md).
+The active worktree uses generic inference after removal of question-specific phases. Historical scores describe older
+revisions, not this pipeline. Rules and decision history live in [AGENTS.md](AGENTS.md).
 
 ## Principle
 
@@ -10,7 +11,7 @@ A ≤3B model is good at choosing and wording, bad at arithmetic, geometry and e
 2. **The model reads the verified facts and writes the answer** — one call when the facts already contain what is needed.
 3. **Code checks the answer**: numbers and dates must trace to a tool result, the question, the retrieved sources, or be
    derivable from two supplied numbers. Otherwise one rewrite, then an answer built from tool results only.
-4. **Evidence comes from code**, never from model-written text, so every locator is real.
+4. **Evidence locators come from tools or retrieval**; their precision and support must still be checked.
 
 ## Data layer
 
@@ -25,6 +26,17 @@ data/index/         units.parquet (1,896 citeable units), pc_<SRC>.json (cached 
 - Every pack has organiser **guide** files that fix conventions (CRS, stored vs displayed values, counting rules). They
   are always in the prompt, together with the question's `Context` column.
 - Values are stored as published (text, `[z]` markers, blanks); types are applied per question.
+- JSON record nulls remain null (missing keys and explicit nulls are not distinguished); text values, including
+  empty strings and literal `"None"`, remain strings. Numeric SQL views only convert columns whose nonblank values
+  are all numeric. Blank-count helpers intentionally include blank-like strings.
+- Shared text extractors emit JSON pointers or single PDF-page locators; image-based PDF pages with little native
+  text get non-generative OCR with page, rendered pixel box, DPI and confidence. OCR requires Poppler `pdftoppm`
+  and `rapidocr-onnxruntime`; adjacent boxes on a line are conservatively grouped, and output remains approximate.
+- Notebook 01 stages each source's outputs and stores source, parser/dependency and output fingerprints in
+  `catalog/parse_cache`. Notebook code-cell changes conservatively invalidate all parser caches. The index checks
+  parser manifests and its own inputs and output, rejecting failed or stale sources. Existing pre-manifest outputs
+  require a notebook 01 rebuild. OCR and embedding caches are separately content-keyed; embedding model names are
+  not pinned to weight digests.
 
 ## Tool layer — `src/citytools`
 
@@ -49,20 +61,10 @@ question + Context + pack_id
   ├─ retrieve  ── pack guides + sheet directory + top passages (≈2.3k tokens median)
   ├─ pinned records   rows/features for identifiers named in the question (exact fields, blanks marked)
   │
-  ├─ code-made fact phases (first that applies; no model call)
-  │    spreadsheet packs  _auto_lookup   sheet chosen by sheetrank, lookup_many from the question's years/labels,
-  │                                      comparison already computed (highest/closest/share/change)
-  │    GTFS packs         gtfsphase      service-day counts, station/platform, entrance distance and pathway time,
-  │                                      radius counts, flag counts
-  │    raster packs       rasterphase    class areas inside the boundary, shares with/without water, change,
-  │                                      transitions, tile coverage and direction of the gap
-  │    Helsinki graph     graphphase     label/link counts, focus building, named relations, key facts first
-  │    Hebrides packs     hebphase       study-area raster/point facts, pair unions, audit budget
-  │    point-cloud packs  pointphase     header, class/withheld/first-last counts, extents, Z in metres, density,
-  │                                      teaching-grid counts
-  │    document packs     docphase       (OFF, opt-in) paper choice, best PDF pages + sentences, arithmetic on question numbers
-  │    table/JSON/vector  tablephase     (OFF, opt-in) exact counts/shares/stats for the columns and values the question names
-  │                       sqlphase       row grounding for names/IDs/dates + model-written read-only SQL on typed views
+  ├─ guarded source-derived facts
+  │    spreadsheets       sheet ranking, cell lookup and comparisons
+  │    tables/vectors      row grounding + model-written read-only SQL; tablephase is opt-in
+  │    documents           retrieval and arithmetic on question values; extended docphase is opt-in
   │
   ├─ step loop (≤ 9 tool steps, schema-constrained JSON actions)
   │    tool menu filtered by the pack's file families; `calc` hidden until a numeric result exists;
@@ -85,8 +87,11 @@ run's `config.json`.
 - Typed views: numeric-looking columns become DOUBLE, blanks NULL, decimal commas fixed; leading-zero IDs and marker
   columns stay text. Vector layers become `vec_<SRC>` with `_x, _y, _geom_type` and, for projected CRSs, `_area, _length`.
 - Prompt rules: data rows only (never subtract 1 for the header), compute everything in the query, quote names that need it.
-- Repair: wrong view names, `TRY_CAST(x) AS T`, numeric `= ''`, file names used as tables; ≤ 3 retries, ≤ 2 successful
-  queries; file reads blocked. Results and row locators go into the final prompt.
+- Repair: wrong view names, `TRY_CAST(x) AS T` and file names used as tables; ≤ 3 retries, ≤ 2 successful queries;
+  file reads blocked. Evidence and traces record the executed SQL, including repairs, rather than the model's draft.
+- For narrowly recognized single counts of explicitly null or empty-string values, validate the count query and its
+  named filters; correct only specific conflicting missing-value predicates, then return the computed count directly.
+  If no valid query is obtained, report that the count was not established. Other questions use the usual model path.
 
 ### Answer check (`agent._unsupported`)
 
@@ -113,22 +118,14 @@ Local scores are sanity checks; only the leaderboard is independent. Test-source
 
 ## Coverage today
 
-| Family (Test questions) | Approach | State |
-|---|---|---|
-| Spreadsheets (~72) | auto lookup + sheet ranking + block-aware lookups | strongest |
-| GTFS (32) | gtfsphase facts | in v5 (26 of 32 answers got a facts block); no reference set, so no isolated score; the holiday-date fix needs a re-run |
-| ESA WorldCover (28), Seattle LAZ (16) | raster/point facts | built; smoke 0.88 / 0.75 |
-| Tables, JSON, vector (~190) | tablephase facts (OFF by default, v17 worse) (named columns/values, exact counts, shares, stats) + grounding + model SQL | eval_testsrc 0.627 → 0.76 locally but v17 scored 0.4556 vs v15 0.47308; v17 pending |
-| Documents (64) | docphase: paper choice, PDF pages in full + best sentences with page numbers, code arithmetic on numbers the question prints | built (v16) but OFF: scored 0.4599 vs 0.4730 without it; enable with QALOOP_DOCPHASE=1 |
-| Outer Hebrides DSM/DTM + LAZ (24) | hebphase facts: per-study areas, admissible stats, point counts, unions, hole, audit-budget pair | built (v10); checked against citytools on one study, no reference set |
-| Helsinki CityGML/OSM graph (24) | graphphase facts: exact-label counts, ID normalisation, enrichment links, heights, Dataset bbox check, 'Lautatarhankatu 10' building, named relations, parking and roof candidates | built (v13); ~19 of 24 answers match the facts on a hand read, no reference set |
-| 3DBAG + Seremban (22) | bagphase (counts, PV screen, roof area, closed-solid volumes) + seremphase (2-leg connection scan, departures, inventory/trap lines) | built (v14); hand-read 20 of 22 |
-| Sanborn (15) | sanbphase: OCR-located crops read by the vision model / re-OCR, parsed scale, hose, index rows, notes; key-convention rules | built (v15); ~9 of 15 right on a hand read; fill colour, storeys and block membership weak |
-| IFC, NeTEx | tools exist, no automatic facts yet | next |
+Spreadsheet, table, document and spatial cases use the generic paths shown above. GTFS, rasters, point clouds,
+IFC and map images have deterministic tools, but automatic end-to-end coverage after removing the specialized
+phases has not been measured. Historical phase checks and evidence-refresh scripts are available in the prior Git
+revision, not in this runtime.
 
 ## Roadmap
 
 1. Code-made share/distinct/max templates for table questions (replace model-written SQL for the common patterns).
 2. Document questions: table readers (rows of a PDF table as records) and better operand picking; then Sanborn colour/storey reading.
 3. Default answers for trap questions ("can we treat X as Y"): state the limitation and cite the guide's wording.
-4. Grow `eval_testsrc` to the raster, GTFS, 3DBAG and document families with independent oracles.
+4. Expand independent Train or approved-source tests for raster, GTFS, 3D and document processing.

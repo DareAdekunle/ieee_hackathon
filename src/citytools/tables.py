@@ -50,8 +50,8 @@ def card(stem: str, n_examples: int = 3, max_cols: int = 60) -> str:
     src = stem.split("__")[0]
     lines = [f"[{src_file(src) if src in sources().index else stem} · {len(df)} rows]"]
     for c in [c for c in df.columns if not c.startswith("_")][:max_cols]:
-        s = df[c].astype(str)
-        nonblank = s[s.str.strip() != ""]
+        s = df[c].astype("string")
+        nonblank = s[s.notna() & (s.str.strip() != "")]
         ex = ", ".join(repr(v[:40]) for v in nonblank.drop_duplicates().head(n_examples))
         lines.append(f"- {c}: {len(nonblank)} non-blank, {nonblank.nunique()} distinct; e.g. {ex}")
     return "\n".join(lines)
@@ -71,8 +71,8 @@ def _row_ev(stem, row, claim=""):
 def find_rows(stem: str, column: str, value, exact: bool = True, key_cols: list[str] | None = None) -> ToolResult:
     """Rows where column == value (or contains it). Evidence cites each row by line/record and key column."""
     df = table(stem)
-    s = df[column].astype(str)
-    hit = df[s == str(value)] if exact else df[s.str.contains(str(value), case=False, na=False, regex=False)]
+    s = df[column].astype("string")
+    hit = df[s.eq(str(value)).fillna(False)] if exact else df[s.str.contains(str(value), case=False, na=False, regex=False)]
     ev = []
     for _, r in hit.head(20).iterrows():
         e = _row_ev(stem, r, f"{column}={r[column]}")
@@ -85,9 +85,9 @@ def find_rows(stem: str, column: str, value, exact: bool = True, key_cols: list[
 
 def blanks(stem: str, column: str) -> ToolResult:
     """Count blank/NULL-like values (empty string, whitespace, 'NULL', 'null', 'None', 'NaN')."""
-    s = table(stem)[column].astype(str).str.strip()
-    is_blank = s.isin(["", "NULL", "null", "None", "NaN", "nan"])
-    by = s[is_blank].replace("", "<empty>").value_counts().to_dict()
+    s = table(stem)[column].astype("string").str.strip()
+    is_blank = s.isna() | s.isin(["", "NULL", "null", "None", "NaN", "nan"])
+    by = s[is_blank].fillna("<null>").replace("", "<empty>").value_counts().to_dict()
     return ToolResult(int(is_blank.sum()), "rows", [Evidence(stem.split("__")[0], f"{src_file(stem.split('__')[0])}, column {column}",
                                                           f"blank-like values: {by}")], data=by)
 
@@ -110,5 +110,5 @@ def compare_keys(a: pd.DataFrame | str, col_a: str, b: pd.DataFrame | str, col_b
 
 
 def value_counts(stem: str, column: str, top: int = 30) -> pd.DataFrame:
-    s = table(stem)[column].astype(str)
+    s = table(stem)[column].astype("string")
     return s.value_counts().head(top).rename_axis(column).reset_index(name="n")
