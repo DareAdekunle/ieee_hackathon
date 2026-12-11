@@ -185,7 +185,7 @@ def n_doc(s: State) -> dict:
     """Documents: opt-in passage phase; otherwise only the arithmetic on numbers the question prints."""
     q, st = s["q"], s["st"]
     out: dict = {}
-    if docphase.applies(st.pack_id) and os.environ.get("QALOOP_DOCSTORE", "1") == "1":
+    if docphase.applies(st.pack_id) and os.environ.get("QALOOP_DOCSTORE", "0") == "1":
         try:
             from citytools import docstore
             dblock, dres = docstore.block(st.pack_id, str(q.Question))
@@ -551,10 +551,10 @@ def n_polish(s: State) -> dict:
                         best, best_s = alt, sc
             trace.append({"action": "best_of_k", "k": _k, "base_score": _score(final)[0], "drafts": tried, "picked_score": best_s[0]})
             final = best
-    if os.environ.get("QALOOP_LEADCHECK") == "append" and final:
+    if os.environ.get("QALOOP_LEADCHECK", "append") == "append" and final:
         _al = A._lead_lines(auto_block)
         if _al:
-            _add = A._append_missing(_al, str(final), f"{q.Question} {q.Context}")
+            _add = A._append_missing(_al, str(final), f"{q.Question} {q.Context}", question=str(q.Question))
             if _add:
                 trace.append({"action": "append_leads", "added": _add[:400]})
                 final = str(final).rstrip() + " " + _add
@@ -608,7 +608,7 @@ def n_evidence(s: State) -> dict:
             seen.add(line); ev.append(line)
     ans_txt = A._clean_answer(s["final"])
     if len(ev) < 2:
-        for e in A._fallback_evidence(ctx["hits"], guides_src, ans_txt):
+        for e in A._fallback_evidence(ctx["hits"], guides_src, ans_txt, question=str(q.Question)):
             line = re.sub(r"[\r\n]+", " ", e.line())
             if line not in seen and len(ev) < 4:
                 seen.add(line); ev.append(line)

@@ -36,13 +36,24 @@ def _orchestrator() -> dict:
     return {"name": "langgraph (qaloop.graph)", "langgraph": version("langgraph"), "langchain-core": version("langchain-core")}
 
 
+def _git_state() -> dict:
+    import subprocess
+    try:
+        root = Path(__file__).resolve().parents[2]
+        c = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, capture_output=True, text=True).stdout.strip())
+        return {"commit": c, "dirty": dirty}
+    except Exception:
+        return {}
+
+
 def write_config(d: Path, llm, question_set: str, extra: dict | None = None) -> dict:
     import citytools, evalkit
     cfg = {"created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "question_set": question_set,
            "model": llm.info(), "citytools": citytools.__version__, "evalkit": evalkit.__version__,
            "agent": {"max_tool_steps": agent.MAX_TOOL_STEPS, "step_tokens": agent.STEP_TOKENS,
                      "final_tokens": agent.FINAL_TOKENS}, "python": platform.python_version(),
-           "orchestrator": _orchestrator(), **(extra or {})}
+           "orchestrator": _orchestrator(), "git": _git_state(), **(extra or {})}
     (d / "config.json").write_text(json.dumps(cfg, indent=1, default=str))
     return cfg
 

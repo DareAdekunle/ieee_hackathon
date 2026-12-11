@@ -445,13 +445,44 @@ def _with_guide(ev, q):
     return list(ev) + [x for x in extra if x not in ev]
 
 
-def _fallback_evidence(hits, guides_src, answer, n=3):
-    """Top retrieved units (not pack guides) as evidence, with a short quote of the passage as the claim."""
+_EV_STOP = set("this that these those with from were have been which what when where does than then there their they also into only same each both about would could should".split())
+
+
+def _evwords(s):
+    return {w for w in re.findall(r"[a-z0-9][a-z0-9.%]*", str(s).lower()) if (len(w) > 3 and w not in _EV_STOP) or w[:1].isdigit()}
+
+
+def _best_sentence(text, ref, n=200):
+    """The sentence of a passage that shares most words with the answer (numbers count double), as a verbatim claim."""
+    t = re.sub(r"\s+", " ", str(text)).strip()
+    sents = [x for x in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", t) if x] or [t]
+    rw = _evwords(ref)
+    def score(x):
+        ws = _evwords(x)
+        return sum(2 if w[:1].isdigit() else 1 for w in ws & rw) / (1 + 0.02 * len(x))
+    best = max(sents, key=score)
+    return (best if score(best) > 0 else sents[0])[:n].rstrip()
+
+
+def _fallback_evidence(hits, guides_src, answer, n=3, question=""):
+    """Top retrieved units (not pack guides) as evidence, with a short quote of the passage as the claim.
+    QALOOP_EVSENT=1 (opt-in): for passages from documents the quote is the sentence that best matches the answer, and the passages whose
+    sentence matches best come first."""
     out = []
     try:
         pool = hits[~hits.kind.isin(["guide"])] if "kind" in hits else hits
     except Exception:
         pool = hits
+    if os.environ.get("QALOOP_EVSENT") == "1" and len(pool):
+        ref = f"{answer} {question}"
+        rows = []
+        for _, r in pool.iterrows():
+            doc = r.get("kind") == "text"
+            sent = _best_sentence(r.get("text", ""), ref) if doc else _snippet(r.get("text", ""))
+            sc = (sum(2 if w[:1].isdigit() else 1 for w in _evwords(sent) & _evwords(answer)) if doc else 0)
+            rows.append((sc, r.source_id, r.locator, sent))
+        rows = sorted(rows, key=lambda x: -x[0])[:n]          # stable: ties keep retrieval order
+        return [Evidence(a, b, c) for _, a, b, c in rows]
     for _, r in pool.head(n).iterrows():
         out.append(Evidence(r.source_id, r.locator, _snippet(r.get("text", ""))))
     return out
@@ -705,7 +736,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 sql_trace.append({"action": "raster_facts", "chars": len(vblock)})
         except Exception as e:
             sql_trace.append({"action": "raster_facts", "error": f"{type(e).__name__}: {e}"[:200]})
-    if docphase.applies(st.pack_id) and os.environ.get("QALOOP_DOCSTORE", "1") == "1":
+    if docphase.applies(st.pack_id) and os.environ.get("QALOOP_DOCSTORE", "0") == "1":
         try:
             from citytools import docstore
             dblock, dres = docstore.block(st.pack_id, str(q.Question))
@@ -1038,12 +1069,12 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 best, best_s = ranked[0][2], (ranked[0][0], ranked[0][1])
             trace.append({"action": "best_of_k", "k": _k, "base_score": _score(final)[0], "drafts": tried, "picked_score": best_s[0]})
             final = best
-    if os.environ.get("QALOOP_LEADCHECK") == "append" and final:      # no model call: add the code-made sentences whose key values the answer lacks
+    if os.environ.get("QALOOP_LEADCHECK", "append") == "append" and final:      # no model call: add the code-made sentences whose key values the answer lacks
         _al = _lead_lines(auto_block)
         if _al:
-            _add = _append_missing(_al, str(final), f"{q.Question} {q.Context}")
+            _add = _append_missing(_al, str(final), f"{q.Question} {q.Context}", question=str(q.Question))
             if _add:
-                trace.append({"action": "append_leads", "added": _add[:400]})
+                trace.append({"action": "append_leads", "added": _add})
                 final = str(final).rstrip() + " " + _add
     leads = _lead_lines(auto_block) if os.environ.get("QALOOP_LEADCHECK") == "1" else []   # opt-in: it cannot tell required numbers from supporting ones (18 of 87 good answers flagged)
     if leads and final:
@@ -1088,7 +1119,7 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             seen.add(line); ev.append(line)
     ans_txt = _clean_answer(final)
     if len(ev) < 2:                            # never leave an answer uncited: fall back to the best retrieved units
-        for e in _fallback_evidence(ctx["hits"], guides_src, ans_txt):
+        for e in _fallback_evidence(ctx["hits"], guides_src, ans_txt, question=str(q.Question)):
             line = re.sub(r"[\r\n]+", " ", e.line())
             if line not in seen and len(ev) < 4:
                 seen.add(line); ev.append(line)
@@ -1106,10 +1137,15 @@ _NUMTOK = re.compile(r"(?<![\w.:/_-])-?\d[\d,]*\.?\d*(?![\w:/_-])")
 
 def _doc_append(st, question: str, final: str, trace: list) -> str:
     """Document packs: add table figures for the rows/columns the question names when the answer leaves them out (switch QALOOP_DOCAPPEND=0)."""
-    if os.environ.get("QALOOP_DOCAPPEND", "1") != "1" or not final or not docphase.applies(st.pack_id):
+    if os.environ.get("QALOOP_DOCAPPEND", "0") != "1" or not final or not docphase.applies(st.pack_id):
         return final
     try:
         from citytools import docstore
+        if os.environ.get("QALOOP_DOCRENDER", "0") == "1":
+            ren, kind = docstore.render(st.pack_id, question, final)
+            if kind:                         # the calculators decide this case completely: the answer is the code's sentence
+                trace.append({"action": "doc_render", "kind": kind, "model_answer": str(final)[:300]})
+                return ren
         new = docstore.append_missing(st.pack_id, question, final)
         if new != final:
             trace.append({"action": "doc_append", "added_chars": len(new) - len(final)})
@@ -1174,8 +1210,14 @@ _CRITIC_CONTRA = {"type": "object", "required": ["answer"], "properties": {"answ
 _INSTR = re.compile(r"\b(state these|copy|write the answer|do not use outside|should say|say which|in the next line|the next line|report each|answer from these)\b", re.I)
 
 
-def _append_missing(leads: list[str], answer: str, ctx_text: str = "", cap: int = 420) -> str:
-    """Sentences of the code-made lead lines that carry a value (or the Yes/No verdict) the answer does not contain; instruction-like fragments are dropped."""
+def _shares_words(sent: str, question: str, k: int = 2) -> bool:
+    """A lead sentence is only appended when it shares at least k content words with the question (unrelated leads add noise)."""
+    return len(_evwords(sent) & _evwords(question)) >= k
+
+
+def _append_missing(leads: list[str], answer: str, ctx_text: str = "", cap: int = 420, question: str = "") -> str:
+    """Sentences of the code-made lead lines that carry a value (or the Yes/No verdict) the answer does not contain; instruction-like fragments are dropped,
+    and with a question given only sentences that share two content words with it are kept."""
     a = str(answer)
     have = []
     for m in _NUMTOK.findall(a.replace("\u2212", "-")):
@@ -1200,7 +1242,7 @@ def _append_missing(leads: list[str], answer: str, ctx_text: str = "", cap: int 
                     continue
                 nums.append(f)
             lack = [f for f in nums if not any(abs(f - h) <= max(0.006, abs(f) * 1e-9) for h in have)]
-            if lack and sent[:60].lower() not in a.lower():
+            if lack and sent[:60].lower() not in a.lower() and (not question or _shares_words(sent, question)):
                 out.append(sent)
     msg = "; ".join(dict.fromkeys(out))
     return (msg[:cap].rstrip(" ,;") + ".") if msg else ""

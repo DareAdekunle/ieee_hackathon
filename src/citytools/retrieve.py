@@ -425,9 +425,10 @@ def _named_file_boost(u: pd.DataFrame, query: str) -> np.ndarray:
     return boost
 
 
-UNIT_RERANK = os.getenv("CITYTOOLS_UNITRERANK", "docs")      # docs (document packs only) | all | off
+UNIT_RERANK = os.getenv("CITYTOOLS_UNITRERANK", "off")      # docs (document packs only) | all | off
 NEIGHBOURS = int(os.getenv("CITYTOOLS_NEIGHBOURS", "0"))     # document packs: add the other pieces of the page for the top-N passages
-PDF_ONLY = os.getenv("CITYTOOLS_PDFONLY", "1") == "1"        # document packs: skip an HTML copy of an article whose PDF is supplied
+DOC_PAGES = os.getenv("CITYTOOLS_DOCPAGES", "0")             # opt-in: document packs get sentence passages from the page JSON (pagejson.py) instead of 900-char units
+PDF_ONLY = os.getenv("CITYTOOLS_PDFONLY", "0") == "1"        # document packs: skip an HTML copy of an article whose PDF is supplied
 
 
 def _document_pack(pack_id: str) -> bool:
@@ -631,6 +632,12 @@ def context(pack_id: str, question: str, extra: str = "", k: int = 8, budget_cha
     if any(sources().loc[s, "family"] == "spreadsheet" for s in packs().loc[pack_id, "source_ids"]):
         k = max(k, 12)                                   # spreadsheet packs: many near-identical sheets
     hits = search(pack_id, question, k=k, extra=extra)
+    if DOC_PAGES == "1" and _document_pack(pack_id):
+        from . import pagejson
+        ps = pagejson.passages(pack_id, question, k=int(os.getenv("CITYTOOLS_DOCPAGES_K", "10")))
+        if ps:
+            hits = pd.DataFrame([{"kind": "text", "source_id": p["source_id"], "file": p["file"], "family": "document", "role": "data",
+                                  "locator": p["locator"], "title": p["file"], "text": p["text"], "score": 1.0, "twins": []} for p in ps])
     blocks, used, rest = [], 0, []
     more = _page_neighbours(pack_id, hits, NEIGHBOURS) if NEIGHBOURS and _document_pack(pack_id) else {}
     if more:

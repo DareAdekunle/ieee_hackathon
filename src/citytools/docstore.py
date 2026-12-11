@@ -49,7 +49,7 @@ def facts(pack_id: str) -> list[dict]:
     for s in d[d.family == "document"].Source_ID:
         fn = str(src_file(s))
         if fn.lower().endswith(".pdf"):
-            res.extend(build(s, fn, str(src_path(s))))
+            res.extend(f for f in build(s, fn, str(src_path(s))) if len(f.get("label", "")) <= 70)   # a long 'label' is prose the layout parser absorbed
     return res
 
 
@@ -57,8 +57,18 @@ def _words(s: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", s.lower().replace("–", " ").replace("-", " "))
 
 
-def search(pack_id: str, question: str, k: int = 8, pool: int = 30) -> list[dict]:
+def scoped_facts(pack_id: str, question: str) -> list[dict]:
+    """The pack's row facts, limited to the one paper the question is about when that can be told (pagejson.scope)."""
     fs = facts(pack_id)
+    if os.getenv("CITYTOOLS_DOCSCOPE", "1") != "1":
+        return fs
+    from . import pagejson
+    sp = pagejson.scope(pack_id, question)
+    return [f for f in fs if f["source_id"] in sp] if sp else fs
+
+
+def search(pack_id: str, question: str, k: int = 8, pool: int = 30) -> list[dict]:
+    fs = scoped_facts(pack_id, question)
     if not fs:
         return []
     from . import retrieve, unitrerank
@@ -68,13 +78,18 @@ def search(pack_id: str, question: str, k: int = 8, pool: int = 30) -> list[dict
     cand = pd.DataFrame([dict(fs[i], score=float(sc[i])) for i in order if sc[i] > 0])
     if cand.empty:
         return []
-    cand = unitrerank.rerank(question, cand) if len(cand) > 1 else cand
+    cand = unitrerank.rerank(question, cand, min_pool=1)
     cand = cand[cand.get("rerank_score", 1.0) >= FACT_MIN] if "rerank_score" in cand else cand   # irrelevant rows only add noise
     top = cand.head(k).to_dict("records")
     keys = {(t["source_id"], t["locator"]) for t in top}
-    for f in _named_rows(fs, question)[:6]:                      # rows the question names always go in
-        if (f["source_id"], f["locator"]) not in keys:
-            top.insert(0, f); keys.add((f["source_id"], f["locator"]))
+    named = _named_rows(fs, question)[:6]                        # rows the question names go in, unless the reranker finds them unrelated
+    if named:
+        nd = unitrerank.rerank(question, pd.DataFrame(named), min_pool=1)
+        if "rerank_score" in nd:
+            nd = nd[nd["rerank_score"] >= FACT_MIN / 5]
+        for f in nd.to_dict("records"):
+            if (f["source_id"], f["locator"]) not in keys:
+                top.insert(0, f); keys.add((f["source_id"], f["locator"]))
     return top[:k + 4]
 
 
@@ -142,7 +157,7 @@ _SUMCHK = re.compile(r"\b(add up|adds up|sum|account|consistent|unaccounted|miss
 
 def calcs(pack_id: str, question: str) -> tuple[list[str], list[dict]]:
     """Generic calculators on rows/columns the question names. Returns (lines, rows used)."""
-    fs = facts(pack_id)
+    fs = scoped_facts(pack_id, question)
     lines, used = [], []
     if not fs:
         return lines, used
@@ -205,6 +220,49 @@ def calcs(pack_id: str, question: str) -> tuple[list[str], list[dict]]:
     return lines, used
 
 
+_COUNTPCT = re.compile(r"^\s*(\d[\d,]*)\s*\(\s*(\d+(?:\.\d+)?)\s*\)\s*$")
+LEAD_MIN = float(os.getenv("CITYTOOLS_LEAD_MIN", "0.3"))          # cross-encoder relevance (0-1) a row needs to lead the answer
+
+
+def lead_lines(hits: list[dict], question: str, n: int = 2) -> list[str]:
+    """Plain 'count N = P % of n = M' lines for the best-matching count rows, so the answer's numbers come first and labelled.
+    Only rows the cross-encoder rates as relevant (>= LEAD_MIN) lead; the row's own table, group and label are named."""
+    out, seen = [], set()
+    for h in hits:
+        if h.get("rerank_score", 0.0) < LEAD_MIN or len(out) >= n:
+            continue
+        cols = h.get("cols") or []
+        m = _COUNTPCT.match(cols[0][1]) if cols else None
+        if not m:
+            continue
+        key = (h["source_id"], h["table"], h["group"], h["label"])
+        if key in seen:
+            continue
+        seen.add(key)
+        c, p = m.group(1), m.group(2)
+        nn = h.get("n")
+        grp = f" / {h['group']}" if h.get("group") else ""
+        out.append(f"{h['table'].split('.')[0]}{grp} / {h['label']}: count {c} = {p}%" + (f" of n = {int(nn):,}" if nn else "") + f" (page {h['page']})")
+    return out
+
+
+def order_lines(cl: list[str], question: str) -> list[str]:
+    """When the question asks for an order ('prioritise', 'rank', 'largest first') and complements were computed for several rows,
+    state the order by value: 'ORDER (largest first): Wajir 75.79 > Garissa 64.65 > Mandera 59.28'."""
+    if not re.search(r"\b(order|rank|prioriti[sz]e|largest|highest|lowest|smallest|first)\b", question, re.I):
+        return []
+    vals = []
+    for ln in cl:
+        m = re.match(r"\s*(.+?): 100 - [\d.,]+ = ([\d.,]+) \(the share outside", ln)
+        if m:
+            lab = re.sub(r"^(north|south|east|west)?\s*\d+\s*", "", m.group(1), flags=re.I).strip() or m.group(1)
+            vals.append((lab, float(m.group(2).replace(",", ""))))
+    if len(vals) < 2:
+        return []
+    vals.sort(key=lambda t: -t[1])
+    return ["ORDER (largest first): " + " > ".join(f"{a} {_fmt(b)}" for a, b in vals)]
+
+
 def block(pack_id: str, question: str, k: int = 8):
     """('## ...' prompt block, [ToolResult]) with the nearest table rows and the calculator lines."""
     from .core import Evidence, ToolResult
@@ -213,6 +271,10 @@ def block(pack_id: str, question: str, k: int = 8):
     if not hits and not cl:
         return "", []
     txt = ""
+    if os.getenv("CITYTOOLS_DOCLEADS", "0") == "1":                # opt-in: code-made lead lines first
+        ld = lead_lines(hits, question) + order_lines(cl, question)
+        if ld:
+            txt += "## ANSWER LEADS (numbers read from the tables by code; use these first)\n" + "\n".join("- " + x for x in ld) + "\n\n"
     if hits:
         txt += "## Table rows from the PDFs (one line per row; header and group attached)\n" + "\n".join(
             f"- [{h['locator']}] {h['text']}" for h in hits) + "\n\n"
@@ -262,3 +324,68 @@ def append_missing(pack_id: str, question: str, answer: str) -> str:
     if not add:
         return answer
     return answer.rstrip() + " Figures from the table: " + "; ".join(add) + "."
+
+
+# ---- deterministic answer sentences ----------------------------------------------------------------------------------------------
+_PASSQ = re.compile(r"qualif|\bpass|\bfail|\bmeets?\b|accept|eligib|satisf|exceed", re.I)
+_THLINE = re.compile(r"\s*(.+?): (upper|lower|point) value (\S+) vs threshold (.+?) (\S+) -> (MEETS|does NOT meet) the condition")
+_OUTSIDE = re.compile(r"\b(outside|beyond|not within|remaining)\b", re.I)
+_CMPLINE = re.compile(r"\s*(.+?): 100 - ([\d.,]+) = ([\d.,]+) \(the share outside[^)]*\)(?:; at the bounds: 100 - ([\d.,]+) = ([\d.,]+) and 100 - ([\d.,]+) = ([\d.,]+))?")
+
+
+def _short(lab: str) -> str:
+    return re.sub(r"^(north|south|east|west)?\s*\d+\s*", "", lab, flags=re.I).strip() or lab
+
+
+def render(pack_id: str, question: str, answer: str) -> tuple[str, str | None]:
+    """Deterministic wording for the cases the calculators decide completely. Returns (answer, kind); kind is None when the answer is kept.
+    threshold ('who qualifies'): always the code's verdict; order ('prioritise by the share outside'): always the code's order;
+    complement / group sum: the code's sentence when the answer lacks its key number."""
+    lines, _ = calcs(pack_id, question)
+    if not lines:
+        return answer, None
+    # 1) thresholds
+    th = [m for m in (_THLINE.match(l) for l in lines) if m]
+    if th and _PASSQ.search(question):
+        which = th[0].group(2)
+        what = {"upper": "upper end of the range", "lower": "lower end of the range", "point": "value"}[which]
+        op, t = th[0].group(4), th[0].group(5)
+        ok = [(_short(m.group(1)), m.group(3)) for m in th if m.group(6) == "MEETS"]
+        bad = [(_short(m.group(1)), m.group(3)) for m in th if m.group(6) != "MEETS"]
+        a = (f"Only {ok[0][0]} qualifies" if len(ok) == 1 else ("Qualifying: " + ", ".join(n for n, _ in ok)) if ok else "None qualifies")
+        if ok:
+            a += f": its {what} is {ok[0][1]}" if len(ok) == 1 else ""
+            a += f", {op} {t}" if len(ok) == 1 else ""
+        a += "." if not bad else ". Does not qualify: " + "; ".join(f"{n} ({what} {v})" for n, v in bad) + "."
+        return a, "threshold"
+    # 2) complements
+    cm = [m for m in (_CMPLINE.match(l) for l in lines) if m]
+    if cm and _OUTSIDE.search(question):
+        vals = [(_short(m.group(1)), m.group(3)) for m in cm]
+        if len(vals) >= 2 and re.search(r"\b(order|rank|prioriti[sz]e|largest|highest)\b", question, re.I) and not re.search(r"\b(smallest|lowest|least)\b", question, re.I):
+            vs = sorted(vals, key=lambda t: -float(t[1].replace(",", "")))
+            return "Order by the share outside, largest first: " + ", ".join(f"{n} {v}%" for n, v in vs) + ".", "order"
+        if len(vals) == 1:
+            n, v = vals[0]
+            m0 = cm[0]
+            sent = f"{n}: {v}% are outside (100 minus the {m0.group(2)}%)"
+            if m0.group(4) and re.search(r"range|interval|uncertain|bound", question, re.I):
+                sent += f"; carrying the printed range through gives {m0.group(7)}% to {m0.group(5)}%"
+            sent += "."
+            if v not in _nums_of(answer) and v.replace(",", "") not in _nums_of(answer):
+                return sent, "complement"
+        return answer, None
+    # 3) group sums
+    for l in lines:
+        m = re.search(r": (.+?) = ([\d,.]+); stated n = ([\d,]+); unaccounted = [\d,]+ - [\d,.]+ = ([\d,.]+)", l)
+        if m and _SUMCHK.search(question):
+            parts, S, n, miss = m.group(1), m.group(2), m.group(3), m.group(4)
+            sent = f"{parts} = {S}, against a stated n of {n}, so {miss} are unaccounted for"
+            if re.search(r"denominator", question, re.I):
+                sent += f"; the printed percentages are consistent with a denominator of {S}, not {n}"
+            sent += "."
+            have = _nums_of(answer)
+            if miss.replace(",", "") not in have or (re.search(r"denominator", question, re.I) and S.replace(",", "") not in have):
+                return sent, "sum"
+            return answer, None
+    return answer, None
