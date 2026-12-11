@@ -207,3 +207,51 @@ questions were fixed by adding guide-derived wording to the facts (3D parts are 
 explicit "circles do NOT overlap" line) and 33 questions re-run. Two answers kept their v15 text. v18 = v15 + 94 new answers
 (`outputs/submissions/test_20261201_v18.md`); it has not been submitted. Unlike v16/v17, the replaced v15 answers were mostly
 empty or wrong, so this follows the lesson "extend facts to packs with no dedicated step".
+
+
+## Addendum — 2026-12-11: per-pack answer and evidence states for run c4 (evaluation only)
+
+Independent oracle references (written from the raw files without seeing our answers; `eval/oracle/`, git-ignored, never used to
+train or to edit an answer by question ID) scored run `c4` (leaderboard 0.7627; oracle domain-equal 0.752). States per question:
+**answer** = correct (every required element right), partial, wrong (no element right); **evidence** is judged on the elements
+the answer got right: complete (exact locators), incomplete (right but imprecise: whole sheet, column, day, or the wrong file of
+the right dataset), wrong (no usable locator). The oracle's references are not the organisers', so single cells can differ.
+Sorted by mean question score, worst first.
+
+| Pack | n | Correct | Partial | Wrong | Ev. complete | Ev. incomplete | Ev. wrong | Mean | Major cause |
+|---|---|---|---|---|---|---|---|---|---|
+| PLOS Accra / Burgos / Kenya papers | 36 | 1 | 22 | 13 | 10 | 14 | 12 | 0.27 | The 2B model misreads or garbles table values (17 cases) or declines (8); evidence points to the wrong page when the value is wrong |
+| World Bank Kenya road safety | 12 | 1 | 8 | 3 | 11 | 1 | 0 | 0.41 | Declines or omits the derived value and the "what 46% measures" caveat; evidence fine |
+| PVGIS status 2024 | 16 | 3 | 12 | 1 | 12 | 3 | 1 | 0.59 | Right headline, qualifier missing (cSi, footnote definitions); a few wrong verdicts |
+| 3DBAG + Seremban | 22 | 4 | 18 | 0 | 7 | 15 | 0 | 0.61 | Omitted parts (panel area, counts, missing inputs); evidence names the file, not the `stop_times` lines or the right file |
+| Seattle LAZ | 16 | 4 | 12 | 0 | 4 | 8 | 4 | 0.69 | Cell counts and record totals left out; evidence cites the survey file, not the grid rasters |
+| Trindade loads | 24 | 8 | 16 | 0 | 12 | 12 | 0 | 0.70 | Secondary energies and labels omitted; evidence is a whole-day range |
+| ESA WorldCover | 28 | 13 | 15 | 0 | 11 | 11 | 6 | 0.74 | km² and cell counts only in the evidence claim; evidence cites rasters, not ProductNotes / ReadingGuide |
+| RNB buildings | 32 | 18 | 13 | 1 | 15 | 15 | 2 | 0.74 | Reason or caveat missing (plots are intersections, not ownership); wrong record or a generic array cited |
+| Zurich trees | 32 | 17 | 14 | 1 | 17 | 14 | 1 | 0.76 | Counts omitted (77,229; 2,045) and some wrong reasons; second source not cited |
+| Helsinki graph | 24 | 10 | 14 | 0 | 8 | 16 | 0 | 0.77 | Totals and explicit "No" only implied; evidence misses `osm_type` / ID normalisation |
+| Berlin trees | 32 | 14 | 18 | 0 | 18 | 14 | 0 | 0.77 | Denominators and tie status not stated; evidence imprecise |
+| Capital Bikeshare | 24 | 12 | 12 | 0 | 12 | 10 | 2 | 0.78 | Limits of the evidence and exact date ranges omitted; imprecise line blocks |
+| Montréal trees | 24 | 10 | 14 | 0 | 18 | 6 | 0 | 0.79 | Totals and reasons omitted; zero-row locators missing |
+| DESNZ NEED | 12 | 6 | 6 | 0 | 9 | 3 | 0 | 0.80 | Baseline totals, rounding, Note 1 reason omitted |
+| Esplanades IFC | 24 | 13 | 11 | 0 | 18 | 3 | 3 | 0.80 | Footprint area and full list of missing inputs left out; a few wrong reasons |
+| Outer Hebrides | 24 | 11 | 13 | 0 | 17 | 7 | 0 | 0.80 | Pixel counts missing, some garbled lines or signs; pair evidence says "all six studies" |
+| SNCF accessibility | 5 | 2 | 3 | 0 | 5 | 0 | 0 | 0.82 | Interval lengths and totals only in evidence lines |
+| UCD energy stock | 24 | 14 | 10 | 0 | 12 | 11 | 1 | 0.82 | Row counts and EUI values omitted; guide or data file only |
+| ENB2012 | 24 | 11 | 13 | 0 | 16 | 7 | 1 | 0.82 | Ties and units not addressed, one X6/X8 slip; workbook only cited |
+| Sanborn | 15 | 8 | 6 | 1 | 13 | 1 | 1 | 0.83 | Vision model gets fill colour (adobe vs brick) and storeys wrong |
+| GRDF | 10 | 7 | 3 | 0 | 9 | 1 | 0 | 0.85 | Reference periods and per-point values omitted; one wrong claim that P011 is undefined |
+| Dublin trees | 36 | 23 | 13 | 0 | 13 | 23 | 0 | 0.87 | Denominators and reasons omitted; one column or a whole file cited |
+| eThekwini | 24 | 17 | 7 | 0 | 17 | 7 | 0 | 0.87 | Scope caveat omitted; sheet-level, not cell-level, evidence |
+| Victoria GTFS | 32 | 24 | 8 | 0 | 20 | 12 | 0 | 0.89 | Secondary values (134, 162 s, UTC date) only in evidence; timezone not cited |
+| Toulouse | 6 | 5 | 1 | 0 | 4 | 2 | 0 | 0.91 | One wrong reason (cumulative vs annual); guide not cited |
+| DCC legacy offices | 6 | 5 | 1 | 0 | 4 | 2 | 0 | 0.94 | Scope of the readings omitted; Totals line not cited |
+| STATS19 | 24 | 22 | 2 | 0 | 15 | 9 | 0 | 0.96 | Missing explanation of why totals differ; `Analysis.md` or wrong file cited |
+| DCC energy certificates | 12 | 11 | 1 | 0 | 9 | 3 | 0 | 0.98 | One omitted percent change; reason not cited to the guide |
+| Hebrides (greenery, 2 Qs) | 2 | 2 | 0 | 0 | 1 | 1 | 0 | 0.97 | `Analysis.md` guide line missing |
+
+**Reading.** 17 of the 21 wrong answers are in the three document packs, caused by the 2B model reading tables badly, not by
+retrieval or evidence. Everywhere else the loss is partial answers (the headline is right; a secondary value, denominator,
+caveat or reason is missing), then evidence that is right but imprecise. "Wrong evidence" is rare and sits in PLOS, Seattle and
+ESA. Adding guide or metadata lines to match the oracle's citations is not a safe lever: the real judge scored it −0.005
+(`c4_guideonly`), and prefixing claims with the place −0.060; only more precise versions of the lines already cited have support.
