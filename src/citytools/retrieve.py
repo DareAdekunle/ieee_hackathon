@@ -426,6 +426,8 @@ def _named_file_boost(u: pd.DataFrame, query: str) -> np.ndarray:
 
 
 UNIT_RERANK = os.getenv("CITYTOOLS_UNITRERANK", "docs")      # docs (document packs only) | all | off
+NEIGHBOURS = int(os.getenv("CITYTOOLS_NEIGHBOURS", "0"))     # document packs: add the other pieces of the page for the top-N passages
+PDF_ONLY = os.getenv("CITYTOOLS_PDFONLY", "1") == "1"        # document packs: skip an HTML copy of an article whose PDF is supplied
 
 
 def _document_pack(pack_id: str) -> bool:
@@ -433,6 +435,13 @@ def _document_pack(pack_id: str) -> bool:
     from .core import pack_sources
     d = pack_sources(pack_id, "data")
     return len(d) > 0 and bool((d.family == "document").all()) and any(str(f).lower().endswith(".pdf") for f in d.Original_File)
+
+
+def _drop_html_copies(pool: pd.DataFrame) -> pd.DataFrame:
+    """Remove units of x.html when x.pdf is also in the pool's pack: the HTML copy repeats the PDF text but has no tables."""
+    stems = {os.path.splitext(f)[0] for f in pool.file if str(f).lower().endswith(".pdf")}
+    keep = [not (str(f).lower().endswith((".html", ".htm")) and os.path.splitext(f)[0] in stems) for f in pool.file]
+    return pool[keep] if all(keep) is False and sum(keep) >= 8 else pool
 
 
 def search(pack_id: str, query: str, k: int = 8, kinds: list[str] | None = None, mode: str = "auto",
@@ -444,6 +453,8 @@ def search(pack_id: str, query: str, k: int = 8, kinds: list[str] | None = None,
         from . import unitrerank
         pool = _search(pack_id, query, k=unitrerank.POOL, kinds=kinds, mode=mode, exclude_guides=exclude_guides,
                        max_per_source=max_per_source, extra=extra)
+        if PDF_ONLY:
+            pool = _drop_html_copies(pool)
         return unitrerank.rerank(query, pool).head(k)
     return _search(pack_id, query, k=k, kinds=kinds, mode=mode, exclude_guides=exclude_guides, max_per_source=max_per_source, extra=extra)
 
@@ -588,6 +599,26 @@ def sheet_directory(pack_id: str, title_chars: int = 110) -> str:
     return "\n".join(lines)
 
 
+def _page_neighbours(pack_id: str, hits: pd.DataFrame, top: int) -> dict:
+    """Long pages are cut into pieces of at most 900 characters, so a table row can sit in the piece after the one that matched.
+    For the `top` best text passages return the other pieces of the same page (same source and locator) not already in `hits`."""
+    u = pack_units(pack_id)
+    pos = {(a, b, c[:80]): i for i, (a, b, c) in enumerate(zip(u.source_id, u.locator, u.text))}
+    shown = {(a, b, c[:80]) for a, b, c in zip(hits.source_id, hits.locator, hits.text)}
+    out = {}
+    for r in hits.head(top).itertuples():
+        key = (r.source_id, r.locator, r.text[:80])
+        i = pos.get(key)
+        if i is None or r.kind != "text":
+            continue
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(u) and u.source_id[j] == r.source_id and u.locator[j] == r.locator and u.kind[j] == "text":
+                k2 = (u.source_id[j], u.locator[j], u.text[j][:80])
+                if k2 not in shown:
+                    out.setdefault(key, []).append(("[earlier on the same page] " if j < i else "[later on the same page] ") + u.text[j].strip())
+    return out
+
+
 def context(pack_id: str, question: str, extra: str = "", k: int = 8, budget_chars: int = 9000,
             guide_chars: int = 4000, directory_chars: int = 12000) -> dict:
     """Prompt context for one question: pinned guides, the pack's source list, and the top-k retrieved units.
@@ -601,8 +632,13 @@ def context(pack_id: str, question: str, extra: str = "", k: int = 8, budget_cha
         k = max(k, 12)                                   # spreadsheet packs: many near-identical sheets
     hits = search(pack_id, question, k=k, extra=extra)
     blocks, used, rest = [], 0, []
+    more = _page_neighbours(pack_id, hits, NEIGHBOURS) if NEIGHBOURS and _document_pack(pack_id) else {}
+    if more:
+        budget_chars += 1500 * NEIGHBOURS
     for r in hits.itertuples():
         b = f"[{r.kind}] {r.source_id} | {r.locator}\n{r.text.strip()}"
+        if (r.source_id, r.locator, r.text[:80]) in more:
+            b += "\n" + "\n".join(more[(r.source_id, r.locator, r.text[:80])])
         if r.twins:
             b += "\n(identical content also in: " + "; ".join(r.twins[:3]) + ")"
         if r.kind == "sheet_card" and len(b) > 900:          # keep cards compact so more sheets fit the budget
