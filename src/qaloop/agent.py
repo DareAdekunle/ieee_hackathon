@@ -80,6 +80,23 @@ ACTION_SCHEMA = {          # key order matters: action/args are generated first,
 }
 
 
+DOC_COT = os.environ.get("QALOOP_DOCCOT", "0") == "1"      # opt-in: document packs write a short WORKING field before the answer
+DOC_COT_TEXT = ("## HOW TO ANSWER (FOLLOW EXACTLY)\n"
+                "1. WORKING: LIST EACH FIGURE THE QUESTION ASKS FOR AND COPY ITS VALUE, WITH UNIT, FROM THE TABLE ROWS OR PASSAGES ABOVE.\n"
+                "2. IF THE QUESTION NAMES TWO ITEMS, GIVE BOTH VALUES. IF IT ASKS FOR A COUNT, GIVE THE COUNT, NOT ONLY A PERCENTAGE.\n"
+                "3. USE THE 'COMPUTED BY CODE' LINES FOR ANY ARITHMETIC. DO NOT CALCULATE YOURSELF.\n"
+                "4. THE ANSWER MUST REPEAT EVERY FIGURE FROM YOUR WORKING. IF A FIGURE IS NOT IN THE SOURCES, SAY WHICH ONE IS MISSING.\n\n")
+
+
+def _with_working(schema: dict) -> dict:
+    props = {}
+    for k, v in schema["properties"].items():
+        props[k] = v
+        if k == "args":
+            props["working"] = {"type": "string", "maxLength": 700}
+    return dict(schema, properties=props)
+
+
 SHEET_TOOLS = {"lookup", "lookup_many", "cell", "sheet_view", "find_cells"}
 
 
@@ -470,13 +487,14 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
     st = T.QState(pack_id=q.pack_id, llm=llm, budget=budget, context=str(q.Context), question=str(q.Question))
     menu = T.menu(st)
     names = {t.name for t in menu}
-    schema = dict(ACTION_SCHEMA)
-    schema["properties"] = dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": sorted(names) + ["final"]})
+    _base = _with_working(ACTION_SCHEMA) if (DOC_COT and docphase.applies(q.pack_id)) else ACTION_SCHEMA
+    schema = dict(_base)
+    schema["properties"] = dict(_base["properties"], action={"type": "string", "enum": sorted(names) + ["final"]})
     # when the answer is forced, constrained decoding only allows action "final" with an answer
     schema_nocalc = dict(schema)
     schema_nocalc["properties"] = dict(schema["properties"], action={"type": "string", "enum": sorted(names - {"calc"}) + ["final"]})
     final_schema = {"type": "object", "required": ["action", "answer"],
-                    "properties": dict(ACTION_SCHEMA["properties"], action={"type": "string", "enum": ["final"]})}
+                    "properties": dict(_base["properties"], action={"type": "string", "enum": ["final"]})}
     ifc_block, ifc_res = "", []
     if os.environ.get("QALOOP_IFCPHASE", "1") != "0" and ifcphase.applies(q.pack_id):
         try:
@@ -696,6 +714,12 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
                 for rr in dres:
                     used.append(rr); rec_ev = list(rec_ev) + list(rr.evidence)
                 sql_trace.append({"action": "doc_store", "chars": len(dblock)})
+                if os.environ.get("QALOOP_DOCSHOT", "0") in ("1", "2"):      # opt-in: worked examples from invented tables
+                    from . import docshots
+                    shots = docshots.pick(dblock, steps=os.environ.get("QALOOP_DOCSHOT") == "2")
+                    if shots:
+                        auto_block += shots
+                        sql_trace.append({"action": "doc_shots", "chars": len(shots)})
         except Exception as e:
             sql_trace.append({"action": "doc_store", "error": f"{type(e).__name__}: {e}"[:200]})
     if docphase.applies(st.pack_id):
@@ -705,6 +729,8 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
         if qc:
             auto_block += "## Computed by code (arithmetic on numbers printed in the question)\n" + "\n".join("- " + x for x in qc) + "\n\n"
             sql_trace.append({"action": "doc_arith", "n": len(qc)})
+    if DOC_COT and docphase.applies(st.pack_id):
+        auto_block += DOC_COT_TEXT
     if "sanborn" in str(st.pack_id):
         try:
             sblock, sres = sanbphase.block(q, st)
