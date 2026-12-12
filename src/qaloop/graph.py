@@ -597,6 +597,10 @@ def n_evidence(s: State) -> dict:
             used = [r for r in used if not any(r is a for a in s["auto_res"])]
         used.append(ToolResult(None, None, list(rec_ev)))
     ev, seen = [], set()
+    for t in s["trace"]:                                  # a rendered document answer cites the table rows its numbers were computed from
+        for line in (t.get("evidence") or []) if t.get("action") == "doc_render" else []:
+            if line not in seen:
+                seen.add(line); ev.append(line)
     for r in used:
         for e in r.evidence:
             line = re.sub(r"[\r\n]+", " ", e.line())

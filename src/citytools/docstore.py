@@ -121,7 +121,7 @@ def _named_cols(f: dict, qtext: str) -> list[int]:
     for i, (col, _) in enumerate(f["cols"]):
         cw = [w for w in _words(col) if w not in _STOP]
         cw = [w for w in _words(col) if w not in _STOP - {"total"}]
-        if cw and " ".join(cw) in qn and not set(cw) <= {"n", "ci", "95"}:
+        if cw and f" {' '.join(cw)} " in f" {qn} " and not set(cw) <= {"n", "ci", "95"}:
             idx.append(i)
     return idx
 
@@ -152,7 +152,7 @@ def _threshold_lines(items: list, question: str) -> list[str]:
 
 
 _COMPLEMENT = re.compile(r"\b(outside|beyond|not within|remaining|excluded|left out|more than)\b", re.I)
-_SUMCHK = re.compile(r"\b(add up|adds up|sum|account|consistent|unaccounted|missing|reconcil|denominator|do not match|doesn't match)\b", re.I)
+_SUMCHK = re.compile(r"\b(add up|adds up|sum|account\w*|consistent|unaccounted|missing|reconcil\w*|denominator|do not match|doesn't match|total across)\b", re.I)
 
 
 def calcs(pack_id: str, question: str) -> tuple[list[str], list[dict]]:
@@ -201,12 +201,15 @@ def calcs(pack_id: str, question: str) -> tuple[list[str], list[dict]]:
     # group sums against the stated n
     if _SUMCHK.search(question):
         qw = set(_words(question))
+        top = [h for h in search(pack_id, question, k=8) if h.get("rerank_score", 0.0) >= 0.3]
+        hitgroups = {(h["source_id"], h["table"], h["group"]) for h in top}
         groups: dict[tuple, list[dict]] = {}
         for f in fs:
             if f["cols"] and re.match(r"^\d[\d,]*\s*\(", f["cols"][0][1]):
                 groups.setdefault((f["source_id"], f["table"], f["group"]), []).append(f)
         for (sid, tb, gp), rows in groups.items():
-            hit = [r for r in rows if r in named] or ([r for r in rows if set(w for w in _words(gp) if w not in _STOP) & qw and len(_words(gp)) <= 6])
+            hit = [r for r in rows if r in named] or ([r for r in rows if set(w for w in _words(gp) if w not in _STOP) & qw and len(_words(gp)) <= 6]) \
+                or (rows if (sid, tb, gp) in hitgroups else [])
             if not hit or len(rows) < 2:
                 continue
             counts = [(r["label"], _num(r["cols"][0][1])) for r in rows]
@@ -337,13 +340,32 @@ def _short(lab: str) -> str:
     return re.sub(r"^(north|south|east|west)?\s*\d+\s*", "", lab, flags=re.I).strip() or lab
 
 
+_LAST_ROWS: list[dict] = []
+
+
+def last_evidence() -> list[str]:
+    """Evidence lines ('SRC | file, page N, Table row | group - label: value') for the table rows the last `render` call used."""
+    out, seen = [], set()
+    for r in _LAST_ROWS:
+        key = (r["source_id"], r["locator"])
+        if key in seen:
+            continue
+        seen.add(key)
+        vals = "; ".join(f"{c + ' ' if c else ''}{v}" for c, v in r.get("cols", [])[:4])
+        g = (r.get("group") or "").strip()
+        out.append(f"{r['source_id']} | {r['locator']} | {(g + ' - ') if g else ''}{r['label']}: {vals}"[:230])
+    return out[:4]
+
+
 def render(pack_id: str, question: str, answer: str) -> tuple[str, str | None]:
     """Deterministic wording for the cases the calculators decide completely. Returns (answer, kind); kind is None when the answer is kept.
     threshold ('who qualifies'): always the code's verdict; order ('prioritise by the share outside'): always the code's order;
     complement / group sum: the code's sentence when the answer lacks its key number."""
-    lines, _ = calcs(pack_id, question)
+    _LAST_ROWS.clear()
+    lines, used_rows = calcs(pack_id, question)
+    _LAST_ROWS.extend(used_rows)
     if not lines:
-        return answer, None
+        return _count_share(pack_id, question, answer)
     # 1) thresholds
     th = [m for m in (_THLINE.match(l) for l in lines) if m]
     if th and _PASSQ.search(question):
@@ -370,7 +392,10 @@ def render(pack_id: str, question: str, answer: str) -> tuple[str, str | None]:
             m0 = cm[0]
             sent = f"{n}: {v}% are outside (100 minus the {m0.group(2)}%)"
             if m0.group(4) and re.search(r"range|interval|uncertain|bound", question, re.I):
-                sent += f"; carrying the printed range through gives {m0.group(7)}% to {m0.group(5)}%"
+                lo_, hi_ = sorted([m0.group(5), m0.group(7)], key=lambda t: float(t.replace(",", "")))
+                sent += f"; carrying the printed range through gives {lo_}% to {hi_}%"
+                if re.search(r"confidence", question, re.I):
+                    sent += " (the printed bracket is an uncertainty range, not a 95% confidence interval)"
             sent += "."
             if v not in _nums_of(answer) and v.replace(",", "") not in _nums_of(answer):
                 return sent, "complement"
@@ -380,7 +405,9 @@ def render(pack_id: str, question: str, answer: str) -> tuple[str, str | None]:
         m = re.search(r": (.+?) = ([\d,.]+); stated n = ([\d,]+); unaccounted = [\d,]+ - [\d,.]+ = ([\d,.]+)", l)
         if m and _SUMCHK.search(question):
             parts, S, n, miss = m.group(1), m.group(2), m.group(3), m.group(4)
-            sent = f"{parts} = {S}, against a stated n of {n}, so {miss} are unaccounted for"
+            if miss.replace(",", "") in ("0", "0.0"):
+                return answer, None
+            sent = f"{parts} = {S}, against a stated n of {n}, so {miss} {'is' if miss.replace(',', '') == '1' else 'are'} unaccounted for"
             if re.search(r"denominator", question, re.I):
                 sent += f"; the printed percentages are consistent with a denominator of {S}, not {n}"
             sent += "."
@@ -388,4 +415,41 @@ def render(pack_id: str, question: str, answer: str) -> tuple[str, str | None]:
             if miss.replace(",", "") not in have or (re.search(r"denominator", question, re.I) and S.replace(",", "") not in have):
                 return sent, "sum"
             return answer, None
-    return answer, None
+    return _count_share(pack_id, question, answer)
+
+
+_HOWMANY = re.compile(r"\b(how many|what (?:share|percent\w*|proportion|fraction)|count and percent\w*)\b", re.I)
+_DECLINE = re.compile(r"\b(not (?:provided|available|reported|stated|given|specified|found|included|listed|identified)|no (?:data|information|figure|value|count|number)|"
+                      r"cannot|can't|unable|does not (?:state|provide|report|give|specify|contain)|insufficient|unclear)\b", re.I)
+_NOCS = re.compile(r"\b(at least|at most|combined|in total|altogether|or more|or fewer|whole|entire|overall|all respondents|full sample)\b", re.I)   # sums or other denominators: not one printed row
+CS_MIN = float(os.getenv("CITYTOOLS_CS_MIN", "0.85"))               # cross-encoder relevance a row needs to be read out as the answer
+
+
+def _count_share(pack_id: str, question: str, answer: str) -> tuple[str, str | None]:
+    """'How many ... and what share': read the best-matching 'count (percent)' rows of one table group out as 'N of n = P %'.
+    The code's sentence replaces the model's answer only when the model declined or left out the count; otherwise the answer stays."""
+    if not _HOWMANY.search(question) or _NOCS.search(question):
+        return answer, None
+    hits = [h for h in search(pack_id, question, k=8) if h.get("rerank_score", 0.0) >= CS_MIN and h.get("cols") and _COUNTPCT.match(h["cols"][0][1])]
+    if not hits:
+        return answer, None
+    key = (hits[0]["source_id"], hits[0]["table"], hits[0]["group"])
+    rows = [h for h in hits if (h["source_id"], h["table"], h["group"]) == key][:3]
+    parts, counts = [], []
+    for h in rows:
+        m = _COUNTPCT.match(h["cols"][0][1])
+        c, pp = float(m.group(1).replace(",", "")), m.group(2)
+        n = h.get("n")
+        counts.append(_fmt(c))
+        seg = f"{(h.get('group') or '').split('(n')[0].strip()} - {h['label']}: {m.group(1)}" if h.get("group") else f"{h['label']}: {m.group(1)}"
+        if n:
+            seg += f" of {int(n):,} = {_fmt(100 * c / n)}% (printed {pp}%)"
+        else:
+            seg += f" (printed {pp}%)"
+        parts.append(seg)
+    have = set(_nums_of(answer))
+    if not (_DECLINE.search(answer) or any(c.replace(",", "") not in have for c in counts[:1])):
+        return answer, None
+    _LAST_ROWS.clear(); _LAST_ROWS.extend(rows)
+    return "; ".join(parts) + f" (page {rows[0]['page']}, {rows[0]['table'].split('.')[0]}).", "count_share"
+

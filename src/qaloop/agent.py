@@ -1108,6 +1108,10 @@ def answer_question(q, llm, budget: Budget | None = None, k: int = 8, verbose: b
             used = [r for r in used if not any(r is a for a in _auto_res)]
         used.append(ToolResult(None, None, list(rec_ev)))
     ev, seen = [], set()
+    for t in trace:                                       # a rendered document answer cites the table rows its numbers were computed from
+        for line in (t.get("evidence") or []) if t.get("action") == "doc_render" else []:
+            if line not in seen:
+                seen.add(line); ev.append(line)
     for r in used:
         for e in r.evidence:
             line = re.sub(r"[\r\n]+", " ", e.line())
@@ -1137,15 +1141,19 @@ _NUMTOK = re.compile(r"(?<![\w.:/_-])-?\d[\d,]*\.?\d*(?![\w:/_-])")
 
 def _doc_append(st, question: str, final: str, trace: list) -> str:
     """Document packs: add table figures for the rows/columns the question names when the answer leaves them out (switch QALOOP_DOCAPPEND=0)."""
-    if os.environ.get("QALOOP_DOCAPPEND", "0") != "1" or not final or not docphase.applies(st.pack_id):
+    do_append = os.environ.get("QALOOP_DOCAPPEND", "0") == "1"
+    do_render = os.environ.get("QALOOP_DOCRENDER", "0") == "1"
+    if not (do_append or do_render) or not final or not docphase.applies(st.pack_id):
         return final
     try:
         from citytools import docstore
-        if os.environ.get("QALOOP_DOCRENDER", "0") == "1":
+        if do_render:
             ren, kind = docstore.render(st.pack_id, question, final)
             if kind:                         # the calculators decide this case completely: the answer is the code's sentence
-                trace.append({"action": "doc_render", "kind": kind, "model_answer": str(final)[:300]})
+                trace.append({"action": "doc_render", "kind": kind, "model_answer": str(final)[:300], "evidence": docstore.last_evidence()})
                 return ren
+        if not do_append:
+            return final
         new = docstore.append_missing(st.pack_id, question, final)
         if new != final:
             trace.append({"action": "doc_append", "added_chars": len(new) - len(final)})
