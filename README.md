@@ -12,29 +12,35 @@ Competition: <https://zindi.world/competitions/GenAI-for-Good-Challenge> (IEEE H
 
 ## Status
 
+**Final submission: `test_20261212_full_final2.md`, public score 0.775, private score 0.8005 (rank 115).** One complete run of
+the code at commit `ee6e9b8`, no overlay and no per-question selection. Full documentation (architecture, ETL, run time,
+how to reproduce, rules compliance and disclosures): [DOCUMENTATION.md](DOCUMENTATION.md).
+
 | Date | Submission | Public score | What changed |
 |---|---|---|---|
 | 2026-11-24 | v1 | 0.1487 | First end-to-end run; 432/600 answers had no evidence |
-| 2026-11-25 | v3 | 0.1715 | Answer check accepts retrieved context and derivable numbers (fallbacks 106 → 17) |
-| 2026-11-25 | v5 | 0.2542 | Code-made facts for ESA WorldCover rasters and the Seattle LAZ tile; table/GTFS phases |
-| 2026-11-26 | v10 | 0.2717 | + Outer Hebrides facts (24 Qs), share-query SQL repair, Victoria re-run (+0.017) |
-| 2026-11-28 | v15 | 0.4730 | + Helsinki graph, generalised Hebrides/Helsinki key facts, 3DBAG + Seremban, Sanborn (v11–v14 were never submitted; +0.201 over v10) |
-| 2026-11-30 | v17 | 0.4556 | v15 + table facts for 131 table/JSON questions (eval_testsrc 0.627 → 0.768 locally): **worse** (−0.017), table phase now opt-in; v15 remains the best |
-| 2026-11-29 | v16 | 0.4599 | v15 + document phase (full pages, code arithmetic): **worse** (−0.013), reverted; v15 remains the best |
+| 2026-11-28 | v15 | 0.4730 | Code-made fact phases for the first datasets (Helsinki graph, Hebrides, 3DBAG, Seremban, Sanborn) |
+| 2026-12-02 | v21 | 0.6280 | Fact phases for vector, IFC, load, bikeshare, ENB, UCD, STATS19 and other datasets |
+| 2026-12-05 | v26 | 0.7902 | Per-dataset review and exact evidence locators (this file also used a module of hand-copied document answers, deleted on 2026-12-07, so it cannot be reproduced) |
+| 2026-12-08 | c4 | 0.7627 | First reproducible full run after that module was removed |
+| 2026-12-12 | full_final | about 0.75 | Same code and settings as `full_final2` |
+| 2026-12-12 | **full_final2** | **0.775** | Final submission; also reranked document passages, table calculators for document questions |
 
-**Best submission: v15 (0.4730).** v16 and v17 both gained locally and lost on the leaderboard, so local sets are not trusted to pick changes. Local numbers are for orientation only: Train (9 questions) 0.81–0.84, `eval_core` pilot 0.63, Test-source table set
-0.585. Local scores overstate the leaderboard because Test packs contain formats the Train families lack. The leaderboard
-(1 submission/day, 20 total, closes 13 Dec 2026) is the only independent measure.
+Local scores overstated the leaderboard, and several changes that gained locally lost on the leaderboard (v16, v17, `final_clean`),
+so the leaderboard was the final measure. Two full runs of identical code differ in about 11% of answers (Ollama output is not
+bit-identical between runs), and scored 0.75 and 0.775 on the public leaderboard.
 
 ## Compliance (hard rules)
 
 - **One generative model, ≤ 3B parameters:** `Qwen3.5-2B` via Ollama (`qwen3.5:2b`), thinking off, temperature 0, seed 7.
 - **≤ 15 model calls and ≤ 12,000 generated tokens per question**, counted by `qaloop.llm.Budget`; every run logs both.
-  Worst case on the full Test run: 14 calls, 2,888 tokens.
+  Worst case in the final Test run: 7 calls, 651 tokens.
 - **No learning from Test.** Test questions, sources and our own Test answers are never used to train, fine-tune or
   pseudo-label any model. Parsing, indexing, retrieval and calculation on Test sources at inference time are allowed.
   The Test-source evaluation sets (`evalkit/testsrc.py`, `evalkit/smoke_esa.py`) are **evaluation only**.
 - Open-source only; no paid APIs. Each source keeps its own licence (`data/raw/SourceManifest.csv`).
+- Dataset-specific fact phases choose their computation by matching question wording, and some carry hand-written lead
+  sentences and a few typed source facts. These are listed in [DOCUMENTATION.md §11](DOCUMENTATION.md) and `docs/compliance_audit.md`.
 
 ## Repository layout
 
@@ -87,7 +93,7 @@ preds = {r.ID: {"answer": r.answer, "evidence": list(r.evidence)} for r in ans.i
 submission.validate(submission.write(preds, "outputs/submissions/test_run.md"))
 ```
 
-A full Test run takes about 2.5 hours on an Apple M3 Pro (~15–18 s per question).
+A full Test run takes about 70 minutes on an Apple M3 Pro (about 7 s per question). The final run is `scripts/run_final.sh RUN_NAME` (see DOCUMENTATION.md §10).
 
 ## Evaluating locally
 

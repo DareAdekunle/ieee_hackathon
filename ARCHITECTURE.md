@@ -1,6 +1,6 @@
 # Architecture
 
-Status as of 2026-11-28. Public score 0.4730 (v15). Rules and decision history live in [AGENTS.md](AGENTS.md).
+Status as of 2026-12-17: describes the final system (submission `test_20261212_full_final2.md`, public 0.775, private 0.8005). Run commands, run times, rules compliance and disclosures: [DOCUMENTATION.md](DOCUMENTATION.md). The list of phases below was written on 2026-11-28; later phases (vector, IFC, load curves, bikeshare, ENB, UCD, STATS19, Montréal, Dublin, GRDF, Toulouse, SNCF, DESNZ, Victoria, ESA, Seattle, Sanborn, PDF table store) follow the same pattern.
 
 ## Principle
 

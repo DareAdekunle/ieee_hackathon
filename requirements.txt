@@ -30,7 +30,3 @@ tokenizers==0.23.3
 safetensors==0.8.0
 scipy==1.18.1
 scikit-learn==1.10.0
-# only for the optional LangGraph orchestrator (QALOOP_GRAPH=1); the default run does not use it
-langgraph==1.2.25
-langchain-core==1.9.2
-langsmith==0.16.9
